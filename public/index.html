@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>选片修片工作台</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark">修</div>
+          <div>
+            <h1>选片修片工作台</h1>
+            <p>Selection & Retouch</p>
+          </div>
+        </div>
+
+        <section class="panel">
+          <div class="panel-title">导入照片</div>
+          <label class="drop-zone" id="dropZone">
+            <input
+              id="folderInput"
+              type="file"
+              accept="image/*"
+              webkitdirectory
+              directory
+              multiple
+            />
+            <span class="drop-icon">+</span>
+            <span>选择照片文件夹</span>
+            <small>自动导入文件夹内所有图片，状态会保存在当前浏览器</small>
+          </label>
+          <label class="file-fallback">
+            <input id="fileInput" type="file" accept="image/*" multiple />
+            <span>追加单张/多张照片</span>
+          </label>
+        </section>
+
+        <section class="panel">
+          <div class="panel-title">筛选</div>
+          <label class="field">
+            <span>搜索文件名</span>
+            <input id="searchInput" type="search" placeholder="婚礼、棚拍、RAW..." />
+          </label>
+          <label class="field">
+            <span>状态</span>
+            <select id="statusFilter">
+              <option value="all">全部</option>
+              <option value="picked">已选</option>
+              <option value="confirmed">已确认</option>
+              <option value="unpicked">未选</option>
+              <option value="queued">待修</option>
+              <option value="processing">处理中</option>
+              <option value="edited">已修</option>
+              <option value="error">失败</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>最低星级</span>
+            <select id="ratingFilter">
+              <option value="0">不限</option>
+              <option value="1">1 星以上</option>
+              <option value="2">2 星以上</option>
+              <option value="3">3 星以上</option>
+              <option value="4">4 星以上</option>
+              <option value="5">5 星</option>
+            </select>
+          </label>
+        </section>
+
+        <section class="panel">
+          <div class="panel-title">API 设置</div>
+          <label class="field">
+            <span>接口类型</span>
+            <select id="apiModeSelect">
+              <option value="images">Images Edits</option>
+              <option value="responses">Responses Tool</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>API URL</span>
+            <input id="baseUrlInput" type="url" placeholder="https://.../v1" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>API Key</span>
+            <input id="apiKeyInput" type="password" placeholder="留空则使用 .env" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>模型</span>
+            <input id="modelInput" type="text" value="gpt-image-2" />
+          </label>
+          <label class="toggle-field">
+            <input id="codexCliInput" type="checkbox" />
+            <span>Codex CLI 兼容提示词</span>
+          </label>
+          <button id="saveSettingsBtn" class="button secondary" type="button">保存设置</button>
+          <div id="apiStatus" class="api-status">尚未发起修图请求</div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-title">导出</div>
+          <div id="exportFolderLabel" class="folder-label">未选择导出文件夹</div>
+          <button id="chooseExportFolderBtn" class="button secondary" type="button">选择导出文件夹</button>
+        </section>
+      </aside>
+
+      <main class="workspace">
+        <header class="topbar">
+          <div>
+            <div class="eyebrow">Photo Workflow</div>
+            <h2>选片 + AI 修片</h2>
+          </div>
+          <div class="topbar-actions">
+            <button id="selectAllBtn" class="button secondary" type="button">全选当前</button>
+            <button id="confirmSelectionBtn" class="button secondary" type="button">确认选片</button>
+            <button id="batchRetouchBtn" class="button primary small" type="button">批量修片</button>
+            <button id="exportBtn" class="button secondary" type="button">导出已修</button>
+            <button id="clearBtn" class="button danger" type="button">清空项目</button>
+          </div>
+        </header>
+
+        <section class="stats-grid" aria-label="项目统计">
+          <div class="stat">
+            <span id="totalCount">0</span>
+            <small>总照片</small>
+          </div>
+          <div class="stat">
+            <span id="pickedCount">0</span>
+            <small>已选</small>
+          </div>
+          <div class="stat">
+            <span id="confirmedCount">0</span>
+            <small>已确认</small>
+          </div>
+          <div class="stat">
+            <span id="editedCount">0</span>
+            <small>已修</small>
+          </div>
+          <div class="stat">
+            <span id="queuedCount">0</span>
+            <small>待修/失败</small>
+          </div>
+          <div class="stat">
+            <span id="currentCount">0</span>
+            <small>当前筛选</small>
+          </div>
+        </section>
+
+        <section class="content-grid">
+          <div class="gallery-panel">
+            <div class="toolbar">
+              <div class="view-tabs" role="tablist" aria-label="视图">
+                <button class="tab active" data-view="grid" type="button">网格</button>
+                <button class="tab" data-view="compare" type="button">对比</button>
+              </div>
+              <div class="sort-group">
+                <span>排序</span>
+                <select id="sortSelect">
+                  <option value="newest">最新导入</option>
+                  <option value="rating">星级优先</option>
+                  <option value="name">文件名</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="emptyState" class="empty-state">
+              <div class="empty-art">◎</div>
+              <h3>导入照片后开始选片</h3>
+              <p>照片、评分、选择状态和修片结果会保存在当前浏览器。</p>
+            </div>
+
+            <div id="gallery" class="gallery" aria-live="polite"></div>
+          </div>
+
+          <aside class="retouch-panel">
+            <div class="selected-preview" id="selectedPreview">
+              <div class="preview-empty">选择一张照片</div>
+            </div>
+
+            <div class="retouch-header">
+              <div>
+                <div class="panel-title">修片</div>
+                <p id="activePhotoName">未选择照片</p>
+              </div>
+              <button id="downloadBtn" class="icon-button" type="button" title="下载修片结果" disabled>↓</button>
+            </div>
+
+            <div class="queue-summary">
+              <div>
+                <span id="queueDone">0</span>
+                <small>完成</small>
+              </div>
+              <div>
+                <span id="queueTodo">0</span>
+                <small>未完成</small>
+              </div>
+              <div>
+                <span id="queueFailed">0</span>
+                <small>失败</small>
+              </div>
+            </div>
+
+            <label class="field">
+              <span>统一修片提示词</span>
+              <textarea id="promptInput" rows="7">优化户外人像照片，自然调色、修正光影色差；温和淡化痘印、斑点、黑眼圈、毛孔等瑕疵，完全保留原生五官、脸型与面部特征，轻微瘦脸、瘦身(尤其胳膊、腿、肚子)、不变形、不改五官比例；保留皮肤质感，肤色通透自然，整体氛围感柔和，高度还原本人样貌，保证辨识度一致</textarea>
+            </label>
+
+            <div class="quick-prompts">
+              <button data-prompt="优化户外人像照片，自然调色、修正光影色差；温和淡化痘印、斑点、黑眼圈、毛孔等瑕疵，完全保留原生五官、脸型与面部特征，轻微瘦脸、瘦身(尤其胳膊、腿、肚子)、不变形、不改五官比例；保留皮肤质感，肤色通透自然，整体氛围感柔和，高度还原本人样貌，保证辨识度一致" type="button">自然精修</button>
+              <button data-prompt="婚礼纪实风格调色：肤色自然，白纱保留细节，背景干净通透，整体温暖但不过曝。" type="button">婚礼调色</button>
+              <button data-prompt="商业肖像修片：保留皮肤质感，减少杂乱背景，增强面部立体感和服装质感，适合交付客户。" type="button">商业肖像</button>
+              <button data-prompt="证件照精修：背景简洁，面部光线均匀，去除明显瑕疵，保持本人真实自然。" type="button">证件照</button>
+            </div>
+
+            <div class="options-row">
+              <label class="field compact">
+                <span>尺寸</span>
+                <select id="sizeSelect">
+                  <option value="1024x1024">1024</option>
+                  <option value="1536x1024">横图</option>
+                  <option value="1024x1536">竖图</option>
+                  <option value="auto">自动</option>
+                </select>
+              </label>
+              <label class="field compact">
+                <span>质量</span>
+                <select id="qualitySelect">
+                  <option value="auto">自动</option>
+                  <option value="high">高</option>
+                  <option value="medium">中</option>
+                  <option value="low">低</option>
+                </select>
+              </label>
+              <label class="field compact">
+                <span>格式</span>
+                <select id="formatSelect">
+                  <option value="jpeg">JPEG</option>
+                  <option value="png">PNG</option>
+                  <option value="webp">WebP</option>
+                </select>
+              </label>
+              <label class="field compact">
+                <span>上传最长边</span>
+                <select id="inputMaxSideSelect">
+                  <option value="2048">2048</option>
+                  <option value="1536">1536</option>
+                  <option value="1024">1024</option>
+                  <option value="0">原图</option>
+                </select>
+              </label>
+              <label class="field compact">
+                <span>并发</span>
+                <select id="concurrencySelect">
+                  <option value="1">1</option>
+                  <option value="2">2</option>
+                  <option value="3">3</option>
+                  <option value="4">4</option>
+                </select>
+              </label>
+            </div>
+
+            <button id="retouchBtn" class="button primary full" type="button" disabled>修当前照片</button>
+            <button id="resumeBtn" class="button secondary full" type="button">继续未完成任务</button>
+            <button id="stopBatchBtn" class="button danger full hidden" type="button">停止批量任务</button>
+            <div id="retouchStatus" class="status-line" role="status"></div>
+            <div id="requestMeta" class="request-meta hidden"></div>
+
+            <div id="resultPanel" class="result-panel hidden">
+              <div class="panel-title">修片结果</div>
+              <img id="resultImage" alt="修片结果" />
+            </div>
+          </aside>
+        </section>
+      </main>
+    </div>
+
+    <template id="photoCardTemplate">
+      <article class="photo-card">
+        <button class="photo-image-button" type="button">
+          <img alt="" />
+          <span class="zoom-chip">放大</span>
+        </button>
+        <button class="photo-compare-button" type="button">
+          <span class="compare-pane">
+            <img class="compare-original" alt="" />
+            <span>原片</span>
+          </span>
+          <span class="compare-pane">
+            <img class="compare-edited" alt="" />
+            <span>修后</span>
+          </span>
+        </button>
+        <div class="photo-meta">
+          <div class="photo-name"></div>
+          <button class="pick-button" type="button"></button>
+        </div>
+        <div class="photo-subline"></div>
+        <div class="rating-row" aria-label="评分"></div>
+      </article>
+    </template>
+
+    <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="全屏预览">
+      <div class="lightbox-bar">
+        <div id="lightboxTitle" class="lightbox-title"></div>
+        <button id="lightboxCloseBtn" class="icon-button lightbox-close" type="button" title="关闭预览">
+          ×
+        </button>
+      </div>
+      <button id="lightboxPrevBtn" class="icon-button lightbox-nav prev" type="button" title="上一张">
+        ‹
+      </button>
+      <img id="lightboxImage" alt="" />
+      <button id="lightboxNextBtn" class="icon-button lightbox-nav next" type="button" title="下一张">
+        ›
+      </button>
+    </div>
+
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>
