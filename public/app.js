@@ -12,7 +12,7 @@ const SMART_UPLOAD_JPEG_QUALITY = 0.92;
 const FALLBACK_MAX_RETOUCH_CONCURRENCY = 4;
 const MAX_CLIENT_CONCURRENCY = 12;
 const BATCH_CHUNK_MULTIPLIER = 2;
-const DEFAULT_MAX_BATCH_CHUNK_SIZE = 8;
+const MAX_BATCH_CHUNK_SIZE = 8;
 
 const DEFAULT_WORKSPACE = {
   id: WORKSPACE_ID,
@@ -60,7 +60,6 @@ const state = {
     retouchTimeoutMs: 0,
     maxRetouchRetryAttempts: 1,
     maxBatchBodyMb: 128,
-    maxBatchItems: DEFAULT_MAX_BATCH_CHUNK_SIZE,
     enableResponsesApiMode: false
   },
   lightbox: {
@@ -183,7 +182,6 @@ async function applyServerConfig() {
     state.server.retouchTimeoutMs = Math.max(0, Number(config.retouchTimeoutMs || 0));
     state.server.maxRetouchRetryAttempts = Math.max(1, Number(config.maxRetouchRetryAttempts || 1));
     state.server.maxBatchBodyMb = Math.max(1, Number(config.maxBatchBodyMb || 128));
-    state.server.maxBatchItems = Math.max(1, Number(config.maxBatchItems || DEFAULT_MAX_BATCH_CHUNK_SIZE));
     state.server.enableResponsesApiMode = Boolean(config.enableResponsesApiMode);
     configureApiModeOptions();
   } catch {
@@ -1815,13 +1813,8 @@ function getMaxClientConcurrency() {
 function getBatchChunkSize(concurrency) {
   return Math.max(
     1,
-    Math.min(getMaxBatchChunkSize(), clampConcurrency(concurrency) * BATCH_CHUNK_MULTIPLIER)
+    Math.min(MAX_BATCH_CHUNK_SIZE, clampConcurrency(concurrency) * BATCH_CHUNK_MULTIPLIER)
   );
-}
-
-function getMaxBatchChunkSize() {
-  const maxBatchItems = Number(state.server?.maxBatchItems || DEFAULT_MAX_BATCH_CHUNK_SIZE);
-  return Math.max(1, Math.min(DEFAULT_MAX_BATCH_CHUNK_SIZE, Math.round(maxBatchItems)));
 }
 
 function shortEndpoint(apiUrl) {

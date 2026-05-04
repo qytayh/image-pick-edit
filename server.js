@@ -37,7 +37,6 @@ const MAX_RETOUCH_CONCURRENCY = Math.max(
   Math.round(readNumber(process.env.MAX_RETOUCH_CONCURRENCY, 6))
 );
 const MAX_RETOUCH_QUEUE = Math.max(0, Math.round(readNumber(process.env.MAX_RETOUCH_QUEUE, 200)));
-const MAX_BATCH_ITEMS = Math.max(1, Math.round(readNumber(process.env.MAX_BATCH_ITEMS, 32)));
 const MAX_RETOUCH_RETRY_ATTEMPTS = Math.max(
   1,
   Math.round(readNumber(process.env.MAX_RETOUCH_RETRY_ATTEMPTS, 6))
@@ -91,7 +90,6 @@ const server = createServer(async (req, res) => {
         maxRetouchQueue: MAX_RETOUCH_QUEUE,
         maxRetouchRetryAttempts: MAX_RETOUCH_RETRY_ATTEMPTS,
         maxBatchBodyMb: MAX_BATCH_BODY_MB,
-        maxBatchItems: MAX_BATCH_ITEMS,
         retouchTimeoutMs: RETOUCH_TIMEOUT_MS,
         hasServerApiKey: Boolean(process.env.SUB2API_API_KEY)
       });
@@ -591,11 +589,6 @@ async function handleBatchRetouchStart(req, res) {
 
   cleanupBatchJobs();
   const itemCount = Math.max(images.length, imageDataUrls.length, imageNames.length, ids.length);
-  if (itemCount > MAX_BATCH_ITEMS) {
-    return sendJson(res, 413, {
-      error: `单个批量任务最多 ${MAX_BATCH_ITEMS} 张照片，请降低并发或分批提交。`
-    });
-  }
   for (let index = 0; index < itemCount; index += 1) {
     if (apiMode === "responses") {
       if (!imageDataUrls[index]) {
