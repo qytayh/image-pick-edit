@@ -3,6 +3,7 @@ import { stat } from "node:fs/promises";
 import { createReadStream, existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(__dirname, "public");
@@ -10,7 +11,7 @@ const envPath = path.join(__dirname, ".env");
 
 loadEnvFile(envPath);
 
-const PORT = Number(process.env.PORT || 5173);
+const PORT = Number(process.env.PORT || 5174);
 const DEFAULT_BASE_URL = process.env.SUB2API_BASE_URL || "";
 const DEFAULT_MODEL = process.env.IMAGE_MODEL || "gpt-image-2";
 const DEFAULT_RESPONSES_MODEL = process.env.RESPONSES_MODEL || "gpt-5.5";
@@ -22,9 +23,11 @@ const MAX_BODY_BYTES = 55 * 1024 * 1024;
 const MAX_BATCH_BODY_BYTES = Number(process.env.MAX_BATCH_BODY_MB || 512) * 1024 * 1024;
 const RETOUCH_TIMEOUT_MS = Number(process.env.RETOUCH_TIMEOUT_MS || 180000);
 const MAX_RETOUCH_CONCURRENCY = Math.max(1, Number(process.env.MAX_RETOUCH_CONCURRENCY || 3));
-const MAX_RETOUCH_RETRY_ATTEMPTS = Math.max(1, Number(process.env.MAX_RETOUCH_RETRY_ATTEMPTS || 30));
+const MAX_RETOUCH_RETRY_ATTEMPTS = Math.max(1, Number(process.env.MAX_RETOUCH_RETRY_ATTEMPTS || 6));
+const BATCH_JOB_TTL_MS = Number(process.env.BATCH_JOB_TTL_MS || 30 * 60 * 1000);
 const PROMPT_REWRITE_GUARD_PREFIX = "Use the following text as the complete prompt.\nDo not rewrite it:";
 let activeRetouchRequests = 0;
+const retouchSlotWaiters = [];
 const batchRetouchJobs = new Map();
 let lastRetouchStatus = {
   state: "idle",
@@ -82,11 +85,11 @@ const server = createServer(async (req, res) => {
       return await handleBatchRetouchStart(req, res);
     }
 
-    if (url.pathname.startsWith("/api/retouch/batch/") && req.method === "GET") {
-      return handleBatchRetouchStatus(url, res);
+    if (/^\/api\/retouch\/batch\/[^/]+$/.test(url.pathname) && req.method === "GET") {
+      return handleBatchRetouchStatus(url, res, req);
     }
 
-    if (url.pathname.startsWith("/api/retouch/batch/") && req.method === "DELETE") {
+    if (/^\/api\/retouch\/batch\/[^/]+$/.test(url.pathname) && req.method === "DELETE") {
       return handleBatchRetouchCancel(url, res);
     }
 
@@ -113,19 +116,7 @@ server.listen(PORT, () => {
 });
 
 async function handleRetouch(req, res) {
-  if (activeRetouchRequests >= MAX_RETOUCH_CONCURRENCY) {
-    return sendJson(res, 429, {
-      error: `修图请求已达到并发上限 ${MAX_RETOUCH_CONCURRENCY}，请稍后继续。`,
-      status: lastRetouchStatus
-    });
-  }
-
-  activeRetouchRequests += 1;
-  try {
-    return await runRetouch(req, res);
-  } finally {
-    activeRetouchRequests = Math.max(0, activeRetouchRequests - 1);
-  }
+  return await runRetouch(req, res);
 }
 
 async function handleOpenAiProxy(req, res, url) {
@@ -227,36 +218,22 @@ async function runRetouch(req, res) {
     return sendJson(res, 400, { error: "请上传要修片的照片。" });
   }
 
-  const outboundRequest = await buildRetouchRequest({
-    apiMode,
-    baseUrl,
-    model,
-    image,
-    prompt,
-    size,
-    quality,
-    outputFormat,
-    background,
-    codexCli
+  const waitAbortController = new AbortController();
+  let slotAcquired = false;
+  req.on("close", () => {
+    if (!slotAcquired && !res.writableEnded) {
+      waitAbortController.abort(new Error("Client request closed before a retouch slot was available"));
+    }
   });
-  const startedAt = Date.now();
-  lastRetouchStatus = {
-    state: "requesting",
-    at: new Date().toISOString(),
-    apiMode,
-    apiUrl: outboundRequest.apiUrl,
-    model,
-    imageName: image.name || "photo.jpg",
-    uploadBytes: image.size || 0,
-    httpStatus: 0,
-    durationMs: 0,
-    actualParams: null,
-    requestSummary: outboundRequest.requestSummary,
-    error: ""
-  };
-  console.log(
-    `[retouch] -> ${outboundRequest.apiUrl} mode=${apiMode} model=${model} image=${lastRetouchStatus.imageName}`
-  );
+
+  let releaseSlot;
+  try {
+    releaseSlot = await acquireRetouchSlot(waitAbortController.signal);
+    slotAcquired = true;
+  } catch (error) {
+    if (waitAbortController.signal.aborted) return;
+    throw error;
+  }
 
   const abortController = new AbortController();
   const timeout = setTimeout(() => {
@@ -268,17 +245,67 @@ async function runRetouch(req, res) {
     }
   });
 
+  try {
+    const result = await executeRetouch({
+      apiMode,
+      baseUrl,
+      apiKey,
+      model,
+      image,
+      prompt,
+      size,
+      quality,
+      outputFormat,
+      background,
+      codexCli,
+      signal: abortController.signal
+    });
+    return sendJson(res, 200, result);
+  } catch (error) {
+    const status = error.status || lastRetouchStatus;
+    return sendJson(res, error.httpStatus || 502, {
+      error: error.message || "修片请求失败",
+      status,
+      ...(error.detail ? { detail: error.detail } : {})
+    });
+  } finally {
+    clearTimeout(timeout);
+    releaseSlot();
+  }
+}
+
+async function executeRetouch(options) {
+  const outboundRequest = await buildRetouchRequest(options);
+  const startedAt = Date.now();
+  lastRetouchStatus = {
+    state: "requesting",
+    at: new Date().toISOString(),
+    apiMode: options.apiMode,
+    apiUrl: outboundRequest.apiUrl,
+    model: options.model,
+    imageName: options.image.name || "photo.jpg",
+    uploadBytes: options.image.size || 0,
+    httpStatus: 0,
+    durationMs: 0,
+    actualParams: null,
+    requestSummary: outboundRequest.requestSummary,
+    error: ""
+  };
+  console.log(
+    `[retouch] -> ${outboundRequest.apiUrl} mode=${options.apiMode} model=${options.model} image=${lastRetouchStatus.imageName}`
+  );
+
   let upstream;
   try {
     upstream = await fetch(outboundRequest.apiUrl, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${apiKey}`,
+        Authorization: `Bearer ${options.apiKey}`,
         Accept: "application/json",
         ...outboundRequest.headers
       },
       body: outboundRequest.body,
-      signal: abortController.signal
+      signal: options.signal
     });
   } catch (error) {
     const durationMs = Date.now() - startedAt;
@@ -292,12 +319,9 @@ async function runRetouch(req, res) {
       error: message
     };
     console.error(`[retouch] <- network-error ${durationMs}ms ${message}`);
-    return sendJson(res, 502, {
-      error: message,
+    throw createRetouchError(message, 502, {
       status: lastRetouchStatus
     });
-  } finally {
-    clearTimeout(timeout);
   }
 
   const text = await upstream.text();
@@ -320,14 +344,14 @@ async function runRetouch(req, res) {
       error
     };
     console.error(`[retouch] <- error http=${upstream.status} ${durationMs}ms ${error}`);
-    return sendJson(res, upstream.status, {
-      error,
+    throw createRetouchError(error, upstream.status, {
       status: lastRetouchStatus,
-      detail: payload
+      detail: payload,
+      retryAfter: upstream.headers.get("retry-after") || ""
     });
   }
 
-  const result = normalizeImageResponse(payload, outputFormat);
+  const result = normalizeImageResponse(payload, options.outputFormat);
   if (!result.image) {
     lastRetouchStatus = {
       ...lastRetouchStatus,
@@ -338,8 +362,7 @@ async function runRetouch(req, res) {
       error: "接口返回成功，但没有找到图片数据。"
     };
     console.error(`[retouch] <- no-image http=${upstream.status} ${durationMs}ms`);
-    return sendJson(res, 502, {
-      error: "接口返回成功，但没有找到图片数据。",
+    throw createRetouchError("接口返回成功，但没有找到图片数据。", 502, {
       status: lastRetouchStatus,
       detail: payload
     });
@@ -356,14 +379,332 @@ async function runRetouch(req, res) {
   };
   console.log(`[retouch] <- ok http=${upstream.status} ${durationMs}ms`);
 
-  return sendJson(res, 200, {
+  return {
     image: result.image,
     mimeType: result.mimeType,
     revisedPrompt: result.revisedPrompt,
     actualParams: lastRetouchStatus.actualParams,
     requestSummary: lastRetouchStatus.requestSummary,
     status: lastRetouchStatus
+  };
+}
+
+async function handleBatchRetouchStart(req, res) {
+  const contentType = req.headers["content-type"] || "";
+  if (!contentType.includes("multipart/form-data")) {
+    return sendJson(res, 400, { error: "Expected multipart/form-data" });
+  }
+
+  const body = await readRequestBody(req, MAX_BATCH_BODY_BYTES);
+  const form = await parseFormData(contentType, body);
+  const prompt = String(form.get("prompt") || "").trim();
+  const size = String(form.get("size") || "1024x1024");
+  const quality = String(form.get("quality") || "auto");
+  const outputFormat = String(form.get("output_format") || "jpeg");
+  const background = String(form.get("background") || "auto");
+  const apiMode = normalizeApiMode(String(form.get("api_mode") || DEFAULT_API_MODE));
+  const codexCli = parseBoolean(form.get("codex_cli") || DEFAULT_CODEX_CLI);
+  const baseUrl = normalizeBaseUrl(String(form.get("base_url") || DEFAULT_BASE_URL));
+  const apiKey = String(form.get("api_key") || process.env.SUB2API_API_KEY || "");
+  const model = String(
+    form.get("model") || (apiMode === "responses" ? DEFAULT_RESPONSES_MODEL : DEFAULT_MODEL)
+  );
+  const requestedConcurrency = Math.max(1, Number(form.get("concurrency") || MAX_RETOUCH_CONCURRENCY));
+  const concurrency = Math.min(MAX_RETOUCH_CONCURRENCY, requestedConcurrency);
+  const images = form.getAll("image").filter((item) => item instanceof File);
+
+  if (!baseUrl) {
+    return sendJson(res, 400, { error: "缺少 API URL，请在页面设置或 .env 中填写 SUB2API_BASE_URL。" });
+  }
+  if (!apiKey) {
+    return sendJson(res, 400, { error: "缺少 API Key，请在页面设置或 .env 中填写 SUB2API_API_KEY。" });
+  }
+  if (!prompt) {
+    return sendJson(res, 400, { error: "请输入修片要求。" });
+  }
+  if (!images.length) {
+    return sendJson(res, 400, { error: "请上传要修片的照片。" });
+  }
+
+  cleanupBatchJobs();
+
+  const job = {
+    id: randomUUID(),
+    state: "running",
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    finishedAt: 0,
+    concurrency,
+    total: images.length,
+    done: 0,
+    failed: 0,
+    queued: images.length,
+    processing: 0,
+    currentIds: [],
+    error: "",
+    abortController: new AbortController(),
+    clients: new Set(),
+    items: images.map((image, index) => ({
+      id: String(form.getAll("id")[index] || image.name || randomUUID()),
+      name: image.name || `photo-${index + 1}.jpg`,
+      image,
+      state: "queued",
+      attempts: 0,
+      nextAt: 0,
+      error: "",
+      result: null,
+      status: null,
+      startedAt: 0,
+      finishedAt: 0
+    })),
+    options: {
+      apiMode,
+      baseUrl,
+      apiKey,
+      model,
+      prompt,
+      size,
+      quality,
+      outputFormat,
+      background,
+      codexCli
+    }
+  };
+
+  batchRetouchJobs.set(job.id, job);
+  runBatchRetouchJob(job).catch((error) => {
+    job.state = "error";
+    job.error = error?.message || "批量任务失败";
+    job.updatedAt = Date.now();
+    job.finishedAt = Date.now();
+    broadcastBatchJob(job);
   });
+
+  return sendJson(res, 202, buildBatchSnapshot(job, null, { includeAllResults: false }));
+}
+
+function handleBatchRetouchStatus(url, res, req) {
+  const job = getBatchJobFromUrl(url);
+  if (!job) {
+    return sendJson(res, 404, { error: "批量任务不存在或已过期。" });
+  }
+
+  if (url.searchParams.get("stream") === "1") {
+    return streamBatchStatus(job, req, res);
+  }
+
+  return sendJson(res, 200, buildBatchSnapshot(job));
+}
+
+function handleBatchRetouchCancel(url, res) {
+  const job = getBatchJobFromUrl(url);
+  if (!job) {
+    return sendJson(res, 404, { error: "批量任务不存在或已过期。" });
+  }
+
+  if (job.state === "running") {
+    job.state = "cancelled";
+    job.error = "已取消";
+    job.finishedAt = Date.now();
+    job.abortController.abort(new Error("Batch retouch cancelled"));
+    for (const item of job.items) {
+      if (item.state === "queued" || item.state === "processing") {
+        item.state = "cancelled";
+        item.error = "已暂停，等待继续";
+        item.image = null;
+      }
+    }
+    updateBatchCounts(job);
+    broadcastBatchJob(job);
+  }
+
+  return sendJson(res, 200, buildBatchSnapshot(job));
+}
+
+async function runBatchRetouchJob(job) {
+  broadcastBatchJob(job);
+  const workers = Array.from({ length: Math.min(job.concurrency, job.items.length) }, () =>
+    runBatchWorker(job)
+  );
+  await Promise.all(workers);
+
+  if (job.state === "running") {
+    job.state = job.failed > 0 ? "error" : "done";
+    job.error = job.failed > 0 ? "部分照片修片失败" : "";
+    job.finishedAt = Date.now();
+    updateBatchCounts(job);
+    broadcastBatchJob(job);
+  }
+}
+
+async function runBatchWorker(job) {
+  while (job.state === "running" && !job.abortController.signal.aborted) {
+    const item = takeNextBatchItem(job);
+    if (!item) {
+      if (!job.items.some((candidate) => candidate.state === "queued")) return;
+      await delayUntilNextBatchItem(job);
+      continue;
+    }
+
+    await processBatchItem(job, item);
+  }
+}
+
+function takeNextBatchItem(job) {
+  const now = Date.now();
+  const item = job.items.find((candidate) => candidate.state === "queued" && candidate.nextAt <= now);
+  if (!item) return null;
+  item.state = "processing";
+  item.startedAt = Date.now();
+  item.error = "";
+  updateBatchCounts(job);
+  broadcastBatchJob(job, item);
+  return item;
+}
+
+async function processBatchItem(job, item) {
+  let releaseSlot = null;
+  try {
+    releaseSlot = await acquireRetouchSlot(job.abortController.signal);
+    const result = await executeRetouch({
+      ...job.options,
+      image: item.image,
+      signal: job.abortController.signal
+    });
+    item.state = "done";
+    item.result = {
+      image: result.image,
+      mimeType: result.mimeType,
+      revisedPrompt: result.revisedPrompt,
+      actualParams: result.actualParams,
+      requestSummary: result.requestSummary
+    };
+    item.status = result.status;
+    item.finishedAt = Date.now();
+  } catch (error) {
+    if (job.abortController.signal.aborted || job.state === "cancelled") {
+      item.state = "cancelled";
+      item.error = "已暂停，等待继续";
+      item.finishedAt = Date.now();
+    } else if (isRetryableRetouchError(error) && item.attempts < MAX_RETOUCH_RETRY_ATTEMPTS) {
+      item.attempts += 1;
+      item.state = "queued";
+      item.nextAt = Date.now() + buildRetryDelay(item.attempts, parseRetryAfter(error.retryAfter || ""));
+      item.error = "接口忙，后台等待后继续";
+    } else {
+      item.state = "error";
+      item.error = error?.message || "修片失败";
+      item.status = error?.status || null;
+      item.finishedAt = Date.now();
+    }
+  } finally {
+    if (item.state !== "queued" && item.state !== "processing") {
+      item.image = null;
+    }
+    if (releaseSlot) releaseSlot();
+    updateBatchCounts(job);
+    broadcastBatchJob(job, item);
+  }
+}
+
+function updateBatchCounts(job) {
+  job.updatedAt = Date.now();
+  job.done = job.items.filter((item) => item.state === "done").length;
+  job.failed = job.items.filter((item) => item.state === "error").length;
+  job.queued = job.items.filter((item) => item.state === "queued").length;
+  job.processing = job.items.filter((item) => item.state === "processing").length;
+  job.currentIds = job.items.filter((item) => item.state === "processing").map((item) => item.id);
+}
+
+async function delayUntilNextBatchItem(job) {
+  const nextAt = job.items.reduce((min, item) => {
+    if (item.state !== "queued") return min;
+    return Math.min(min, item.nextAt);
+  }, Infinity);
+  if (!Number.isFinite(nextAt)) return;
+  await delayWithSignal(Math.max(350, Math.min(5000, nextAt - Date.now())), job.abortController.signal);
+}
+
+function streamBatchStatus(job, req, res) {
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-store, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no"
+  });
+  res.write(`event: snapshot\ndata: ${JSON.stringify(buildBatchSnapshot(job))}\n\n`);
+
+  const send = (payload) => {
+    if (!res.writableEnded) {
+      res.write(`event: update\ndata: ${JSON.stringify(payload)}\n\n`);
+    }
+  };
+  job.clients.add(send);
+
+  const keepAlive = setInterval(() => {
+    if (!res.writableEnded) res.write(": keepalive\n\n");
+  }, 15000);
+
+  req.on("close", () => {
+    clearInterval(keepAlive);
+    job.clients.delete(send);
+  });
+}
+
+function broadcastBatchJob(job, changedItem = null) {
+  const snapshot = buildBatchSnapshot(job, changedItem, { includeAllResults: false });
+  for (const send of job.clients) {
+    send(snapshot);
+  }
+}
+
+function buildBatchSnapshot(job, changedItem = null, { includeAllResults = true } = {}) {
+  return {
+    id: job.id,
+    state: job.state,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+    finishedAt: job.finishedAt,
+    total: job.total,
+    done: job.done,
+    failed: job.failed,
+    queued: job.queued,
+    processing: job.processing,
+    concurrency: job.concurrency,
+    currentIds: job.currentIds,
+    error: job.error,
+    items: job.items.map((item) => buildBatchItemSnapshot(item, { includeResult: includeAllResults })),
+    item: changedItem ? buildBatchItemSnapshot(changedItem, { includeResult: true }) : null
+  };
+}
+
+function buildBatchItemSnapshot(item, { includeResult = true } = {}) {
+  return {
+    id: item.id,
+    name: item.name,
+    state: item.state,
+    attempts: item.attempts,
+    error: item.error,
+    result: includeResult ? item.result : null,
+    status: item.status,
+    startedAt: item.startedAt,
+    finishedAt: item.finishedAt
+  };
+}
+
+function getBatchJobFromUrl(url) {
+  const id = decodeURIComponent(url.pathname.split("/").pop() || "");
+  return batchRetouchJobs.get(id) || null;
+}
+
+function cleanupBatchJobs() {
+  const now = Date.now();
+  for (const [id, job] of batchRetouchJobs) {
+    if (job.state === "running") continue;
+    if (now - (job.finishedAt || job.updatedAt || job.createdAt) > BATCH_JOB_TTL_MS) {
+      batchRetouchJobs.delete(id);
+    }
+  }
 }
 
 async function serveStatic(pathname, req, res) {
@@ -425,6 +766,79 @@ function normalizeApiMode(value) {
 function parseBoolean(value) {
   if (typeof value === "boolean") return value;
   return ["1", "true", "yes", "on"].includes(String(value || "").toLowerCase());
+}
+
+function acquireRetouchSlot(signal) {
+  if (signal?.aborted) return Promise.reject(signal.reason || new Error("Retouch request aborted"));
+
+  if (activeRetouchRequests < MAX_RETOUCH_CONCURRENCY) {
+    activeRetouchRequests += 1;
+    return Promise.resolve(releaseRetouchSlot);
+  }
+
+  return new Promise((resolve, reject) => {
+    const waiter = () => {
+      signal?.removeEventListener("abort", onAbort);
+      activeRetouchRequests += 1;
+      resolve(releaseRetouchSlot);
+    };
+    const onAbort = () => {
+      const index = retouchSlotWaiters.indexOf(waiter);
+      if (index !== -1) retouchSlotWaiters.splice(index, 1);
+      reject(signal.reason || new Error("Retouch request aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    retouchSlotWaiters.push(waiter);
+  });
+}
+
+function releaseRetouchSlot() {
+  activeRetouchRequests = Math.max(0, activeRetouchRequests - 1);
+  const next = retouchSlotWaiters.shift();
+  if (next) next();
+}
+
+function createRetouchError(message, httpStatus = 500, options = {}) {
+  const error = new Error(message);
+  error.httpStatus = httpStatus;
+  error.status = options.status || null;
+  error.detail = options.detail || null;
+  error.retryAfter = options.retryAfter || "";
+  return error;
+}
+
+function isRetryableRetouchError(error) {
+  const status = Number(error?.httpStatus || 0);
+  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+function parseRetryAfter(value) {
+  if (!value) return 0;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 0;
+}
+
+function buildRetryDelay(attempts, retryAfterMs = 0) {
+  if (retryAfterMs > 0) return retryAfterMs;
+  const base = Math.min(30000, 1500 * 2 ** Math.min(attempts, 5));
+  return base + Math.round(Math.random() * 900);
+}
+
+function delayWithSignal(ms, signal) {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, Math.max(0, ms));
+    signal?.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      { once: true }
+    );
+  });
 }
 
 function buildImageEditsUrl(baseUrl) {

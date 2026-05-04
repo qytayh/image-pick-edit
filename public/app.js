@@ -112,6 +112,8 @@ const els = {
 };
 
 let batchAbortController = null;
+let batchEventSource = null;
+let activeBatchJobId = "";
 let workspaceSaveTimer = null;
 let photosSaveTimer = null;
 
@@ -791,27 +793,25 @@ async function startBatchRetouch({ resumeOnly = false } = {}) {
     }
   }
 
+  const prompt = state.workspace.prompt.trim();
+  if (!prompt) {
+    setStatus("请输入统一修片提示词。", true);
+    return;
+  }
+
   state.batch.running = true;
   state.batch.stopRequested = false;
   state.batch.currentPhotoId = "";
   state.batch.activeIds = [];
   batchAbortController = new AbortController();
+  activeBatchJobId = "";
   render();
-
-  const prompt = state.workspace.prompt.trim();
-  if (!prompt) {
-    state.batch.running = false;
-    batchAbortController = null;
-    render();
-    setStatus("请输入统一修片提示词。", true);
-    return;
-  }
 
   const concurrency = clampConcurrency(state.workspace.retouchOptions.concurrency);
   setStatus(`开始批量修片，并发 ${concurrency}。`, false);
 
   try {
-    await runRetouchQueue(queue, {
+    await runServerBatchRetouch(queue, {
       prompt,
       concurrency,
       signal: batchAbortController.signal
@@ -822,10 +822,14 @@ async function startBatchRetouch({ resumeOnly = false } = {}) {
     state.batch.currentPhotoId = "";
     state.batch.activeIds = [];
     batchAbortController = null;
+    activeBatchJobId = "";
+    closeBatchEventSource();
     scheduleWorkspaceSave();
     render();
     if (wasStopped) {
       setStatus("批量任务已停止，未完成的照片保持待修状态。", false);
+    } else if (state.photos.some((photo) => photo.confirmed && photo.status === "error")) {
+      setStatus("批量修片结束，部分照片失败，可继续未完成任务。", true);
     } else {
       setStatus("批量修片已完成。", false);
     }
@@ -833,62 +837,234 @@ async function startBatchRetouch({ resumeOnly = false } = {}) {
   }
 }
 
-async function runRetouchQueue(queue, options) {
-  const pending = queue.map((photo) => ({
-    id: photo.id,
-    attempts: 0,
-    nextAt: 0
-  }));
-
-  async function worker() {
-    while (!state.batch.stopRequested) {
-      const job = takeNextRetouchJob(pending);
-      if (!job) {
-        if (!pending.length) return;
-        await delayUntilNextRetouchJob(pending, options.signal);
-        continue;
-      }
-
-      const latest = state.photos.find((item) => item.id === job.id);
-      if (!latest || latest.status === "done" || !latest.confirmed) continue;
-
-      const result = await retouchPhotoById(job.id, {
-        prompt: options.prompt,
-        batch: true,
-        signal: options.signal
-      });
-      if (result?.retryable && !state.batch.stopRequested) {
-        job.attempts += 1;
-        job.nextAt = Date.now() + buildRetryDelay(job.attempts, result.retryAfterMs);
-        pending.push(job);
-      }
-    }
+async function runServerBatchRetouch(queue, options) {
+  markBatchQueued(queue);
+  const response = await fetch("/api/retouch/batch", {
+    method: "POST",
+    body: await buildBatchRetouchForm(queue, options),
+    signal: options.signal
+  });
+  const payload = await response.json();
+  if (!response.ok) {
+    throw new Error(payload.error || "批量修片请求失败");
   }
 
-  const workers = Array.from(
-    { length: Math.min(options.concurrency, pending.length) },
-    () => worker()
-  );
-  await Promise.all(workers);
+  activeBatchJobId = payload.id || "";
+  applyBatchSnapshot(payload);
+  if (!activeBatchJobId) return;
+
+  await listenToBatchJob(activeBatchJobId, options.signal);
 }
 
-function takeNextRetouchJob(pending) {
-  const now = Date.now();
-  const index = pending.findIndex((job) => job.nextAt <= now);
-  if (index === -1) return null;
-  return pending.splice(index, 1)[0];
+function markBatchQueued(queue) {
+  const queueIds = new Set(queue.map((photo) => photo.id));
+  state.photos = state.photos.map((photo) => {
+    if (!queueIds.has(photo.id)) return photo;
+    return {
+      ...photo,
+      status: "queued",
+      confirmed: true,
+      picked: true,
+      errorMessage: "",
+      processingStartedAt: 0
+    };
+  });
+  schedulePhotosSave();
+  render();
 }
 
-async function delayUntilNextRetouchJob(pending, signal) {
-  const nextAt = pending.reduce((min, job) => Math.min(min, job.nextAt), Infinity);
-  const waitMs = Math.max(350, Math.min(5000, nextAt - Date.now()));
-  await delayWithSignal(waitMs, signal);
+async function buildBatchRetouchForm(queue, options) {
+  const settings = state.workspace.settings;
+  const apiMode = normalizeApiMode(settings.apiMode);
+  const form = new FormData();
+  form.set("prompt", options.prompt);
+  form.set("size", state.workspace.retouchOptions.size);
+  form.set("quality", state.workspace.retouchOptions.quality);
+  form.set("output_format", state.workspace.retouchOptions.outputFormat);
+  form.set("background", "auto");
+  form.set("api_mode", apiMode);
+  form.set("codex_cli", settings.codexCli ? "1" : "0");
+  form.set("base_url", settings.baseUrl);
+  form.set("api_key", settings.apiKey);
+  form.set("model", settings.model || defaultModelForMode(apiMode));
+  form.set("concurrency", String(options.concurrency));
+
+  let prepared = 0;
+  for (const photo of queue) {
+    setStatus(`正在准备上传：${prepared + 1}/${queue.length} ${photo.relativePath || photo.name}`, false);
+    const uploadBlob = await prepareUploadBlob(photo.originalBlob, {
+      maxSide: state.workspace.retouchOptions.inputMaxSide,
+      mimeType: "image/jpeg",
+      quality: 0.9
+    });
+    form.append("id", photo.id);
+    form.append("image", new File([uploadBlob], replaceExtension(photo.name, "jpg"), { type: uploadBlob.type || "image/jpeg" }));
+    prepared += 1;
+  }
+
+  return form;
 }
 
-function buildRetryDelay(attempts, retryAfterMs = 0) {
-  if (retryAfterMs > 0) return retryAfterMs;
-  const base = Math.min(30000, 1500 * 2 ** Math.min(attempts, 5));
-  return base + Math.round(Math.random() * 900);
+function listenToBatchJob(jobId, signal) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    closeBatchEventSource();
+    batchEventSource = new EventSource(`/api/retouch/batch/${encodeURIComponent(jobId)}?stream=1`);
+
+    const settle = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      closeBatchEventSource();
+      callback(value);
+    };
+
+    const handleMessage = (event) => {
+      const snapshot = JSON.parse(event.data);
+      applyBatchSnapshot(snapshot);
+      if (snapshot.state === "done") {
+        settle(resolve);
+      } else if (snapshot.state === "cancelled") {
+        settle(resolve);
+      } else if (snapshot.state === "error") {
+        settle(resolve);
+      }
+    };
+
+    batchEventSource.addEventListener("snapshot", handleMessage);
+    batchEventSource.addEventListener("update", handleMessage);
+    batchEventSource.onerror = async () => {
+      if (!state.batch.stopRequested && !signal.aborted) {
+        try {
+          const snapshot = await fetchBatchSnapshot(jobId);
+          applyBatchSnapshot(snapshot);
+          if (snapshot.state !== "running") {
+            settle(resolve);
+          }
+        } catch {
+          settle(reject, new Error("批量状态连接中断"));
+        }
+      }
+    };
+    signal.addEventListener(
+      "abort",
+      () => {
+        settle(resolve);
+      },
+      { once: true }
+    );
+  });
+}
+
+async function fetchBatchSnapshot(jobId) {
+  const response = await fetch(`/api/retouch/batch/${encodeURIComponent(jobId)}`);
+  const payload = await response.json();
+  if (!response.ok) {
+    throw new Error(payload.error || "无法读取批量状态");
+  }
+  return payload;
+}
+
+function closeBatchEventSource() {
+  if (!batchEventSource) return;
+  batchEventSource.close();
+  batchEventSource = null;
+}
+
+function applyBatchSnapshot(snapshot) {
+  if (!snapshot) return;
+  state.batch.activeIds = snapshot.currentIds || [];
+  state.batch.currentPhotoId = state.batch.activeIds[0] || "";
+
+  const items = new Map((snapshot.items || []).map((item) => [item.id, item]));
+  if (snapshot.item) {
+    items.set(snapshot.item.id, snapshot.item);
+  }
+  if (!items.size) {
+    render();
+    return;
+  }
+
+  state.photos = state.photos.map((photo) => {
+    const item = items.get(photo.id);
+    return item ? mergeBatchItemIntoPhoto(photo, item) : photo;
+  });
+  schedulePhotosSave();
+  render();
+}
+
+function mergeBatchItemIntoPhoto(photo, item) {
+  if (item.state === "processing") {
+    return {
+      ...photo,
+      status: "processing",
+      confirmed: true,
+      picked: true,
+      errorMessage: "",
+      processingStartedAt: item.startedAt || photo.processingStartedAt || Date.now()
+    };
+  }
+
+  if (item.state === "queued") {
+    return {
+      ...photo,
+      status: "queued",
+      confirmed: true,
+      picked: true,
+      errorMessage: item.error || "",
+      processingStartedAt: 0
+    };
+  }
+
+  if (item.state === "done" && item.result?.image) {
+    if (photo.status === "done" && photo.editedBlob && photo.finishedAt === item.finishedAt) {
+      return {
+        ...photo,
+        lastRetouchStatus: item.status || photo.lastRetouchStatus || null
+      };
+    }
+    const blob = dataUrlToBlob(item.result.image, item.result.mimeType);
+    return {
+      ...photo,
+      status: "done",
+      confirmed: true,
+      picked: true,
+      editedBlob: blob,
+      editedMimeType: item.result.mimeType || blob.type || "image/jpeg",
+      editedVersion: (photo.editedVersion || 0) + 1,
+      revisedPrompt: item.result.revisedPrompt || state.workspace.prompt,
+      requestSummary: item.result.requestSummary || item.status?.requestSummary || null,
+      actualParams: item.result.actualParams || item.status?.actualParams || null,
+      lastRetouchStatus: item.status || null,
+      errorMessage: "",
+      processingStartedAt: 0,
+      finishedAt: item.finishedAt || Date.now()
+    };
+  }
+
+  if (item.state === "error") {
+    return {
+      ...photo,
+      status: "error",
+      confirmed: true,
+      picked: true,
+      errorMessage: item.error || "修片失败",
+      lastRetouchStatus: item.status || photo.lastRetouchStatus || null,
+      processingStartedAt: 0
+    };
+  }
+
+  if (item.state === "cancelled") {
+    return {
+      ...photo,
+      status: photo.status === "done" ? "done" : "queued",
+      confirmed: true,
+      picked: true,
+      errorMessage: item.error || "已暂停，等待继续",
+      processingStartedAt: 0
+    };
+  }
+
+  return photo;
 }
 
 function stopBatchRetouch() {
@@ -897,6 +1073,10 @@ function stopBatchRetouch() {
   if (batchAbortController) {
     batchAbortController.abort();
   }
+  if (activeBatchJobId) {
+    fetch(`/api/retouch/batch/${encodeURIComponent(activeBatchJobId)}`, { method: "DELETE" }).catch(() => {});
+  }
+  closeBatchEventSource();
 }
 
 async function retouchPhotoById(photoId, options = {}) {
@@ -1509,14 +1689,7 @@ function formatBytes(bytes) {
 async function toBlob(image, fallbackMimeType = "image/jpeg") {
   if (!image) throw new Error("接口没有返回图片内容");
   if (image.startsWith("data:")) {
-    const [head, data] = image.split(",");
-    const mime = head.match(/^data:(.*?);base64$/)?.[1] || fallbackMimeType;
-    const binary = atob(data);
-    const bytes = new Uint8Array(binary.length);
-    for (let index = 0; index < binary.length; index += 1) {
-      bytes[index] = binary.charCodeAt(index);
-    }
-    return new Blob([bytes], { type: mime });
+    return dataUrlToBlob(image, fallbackMimeType);
   }
 
   const response = await fetch(image);
@@ -1524,6 +1697,17 @@ async function toBlob(image, fallbackMimeType = "image/jpeg") {
     throw new Error("无法读取修片结果图片");
   }
   return response.blob();
+}
+
+function dataUrlToBlob(image, fallbackMimeType = "image/jpeg") {
+  const [head, data] = image.split(",");
+  const mime = head.match(/^data:(.*?);base64$/)?.[1] || fallbackMimeType;
+  const binary = atob(data || "");
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return new Blob([bytes], { type: mime });
 }
 
 function openDatabase() {
