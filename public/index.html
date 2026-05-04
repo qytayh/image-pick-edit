@@ -76,7 +76,7 @@
             <span>接口类型</span>
             <select id="apiModeSelect">
               <option value="images">Images Edits</option>
-              <option value="responses">Responses Tool</option>
+              <option value="responses" hidden>Responses Tool（实验）</option>
             </select>
           </label>
           <label class="field">
@@ -218,6 +218,7 @@
               <label class="field compact">
                 <span>尺寸</span>
                 <select id="sizeSelect">
+                  <option value="match">匹配原图</option>
                   <option value="1024x1024">1024</option>
                   <option value="1536x1024">横图</option>
                   <option value="1024x1536">竖图</option>
@@ -244,6 +245,7 @@
               <label class="field compact">
                 <span>上传最长边</span>
                 <select id="inputMaxSideSelect">
+                  <option value="smart">智能 4096</option>
                   <option value="2048">2048</option>
                   <option value="1536">1536</option>
                   <option value="1024">1024</option>

@@ -5,9 +5,18 @@ const NATURAL_RETOUCH_PROMPT =
   "优化户外人像照片，自然调色、修正光影色差；温和淡化痘印、斑点、黑眼圈、毛孔等瑕疵，完全保留原生五官、脸型与面部特征，轻微瘦脸、瘦身(尤其胳膊、腿、肚子)、不变形、不改五官比例；保留皮肤质感，肤色通透自然，整体氛围感柔和，高度还原本人样貌，保证辨识度一致";
 const LEGACY_NATURAL_RETOUCH_PROMPT =
   "保留人物真实五官和构图，做自然精修：优化肤色、清理小瑕疵、提升光线层次，整体保持高级、干净、自然。";
+const WORKSPACE_SCHEMA_VERSION = 3;
+const SMART_UPLOAD_MAX_BYTES = 8 * 1024 * 1024;
+const SMART_UPLOAD_MAX_SIDE = 4096;
+const SMART_UPLOAD_JPEG_QUALITY = 0.92;
+const FALLBACK_MAX_RETOUCH_CONCURRENCY = 4;
+const MAX_CLIENT_CONCURRENCY = 12;
+const BATCH_CHUNK_MULTIPLIER = 2;
+const DEFAULT_MAX_BATCH_CHUNK_SIZE = 8;
 
 const DEFAULT_WORKSPACE = {
   id: WORKSPACE_ID,
+  schemaVersion: WORKSPACE_SCHEMA_VERSION,
   activeId: "",
   view: "grid",
   filters: {
@@ -25,11 +34,11 @@ const DEFAULT_WORKSPACE = {
     codexCli: false
   },
   retouchOptions: {
-    size: "1024x1024",
-    quality: "auto",
+    size: "match",
+    quality: "high",
     outputFormat: "jpeg",
-    inputMaxSide: 2048,
-    concurrency: 3
+    inputMaxSide: "smart",
+    concurrency: 2
   },
   exportFolderName: "",
   exportDirHandle: null
@@ -44,6 +53,15 @@ const state = {
     stopRequested: false,
     currentPhotoId: "",
     activeIds: []
+  },
+  server: {
+    maxRetouchConcurrency: FALLBACK_MAX_RETOUCH_CONCURRENCY,
+    maxRetouchQueue: 0,
+    retouchTimeoutMs: 0,
+    maxRetouchRetryAttempts: 1,
+    maxBatchBodyMb: 128,
+    maxBatchItems: DEFAULT_MAX_BATCH_CHUNK_SIZE,
+    enableResponsesApiMode: false
   },
   lightbox: {
     open: false,
@@ -116,6 +134,7 @@ let batchEventSource = null;
 let activeBatchJobId = "";
 let workspaceSaveTimer = null;
 let photosSaveTimer = null;
+const pendingPhotoSaveIds = new Set();
 
 init().catch((error) => {
   console.error(error);
@@ -159,8 +178,32 @@ async function applyServerConfig() {
     if (config.hasServerApiKey && !state.workspace.settings.apiKey) {
       els.apiKeyInput.placeholder = "已使用 .env 中的 API Key";
     }
+    state.server.maxRetouchConcurrency = clampServerConcurrency(config.maxRetouchConcurrency);
+    state.server.maxRetouchQueue = Math.max(0, Number(config.maxRetouchQueue || 0));
+    state.server.retouchTimeoutMs = Math.max(0, Number(config.retouchTimeoutMs || 0));
+    state.server.maxRetouchRetryAttempts = Math.max(1, Number(config.maxRetouchRetryAttempts || 1));
+    state.server.maxBatchBodyMb = Math.max(1, Number(config.maxBatchBodyMb || 128));
+    state.server.maxBatchItems = Math.max(1, Number(config.maxBatchItems || DEFAULT_MAX_BATCH_CHUNK_SIZE));
+    state.server.enableResponsesApiMode = Boolean(config.enableResponsesApiMode);
+    configureApiModeOptions();
   } catch {
     // Local config is optional; the page form can still provide API settings.
+  }
+}
+
+function configureApiModeOptions() {
+  const responsesOption = els.apiModeSelect?.querySelector('option[value="responses"]');
+  if (!responsesOption) return;
+  responsesOption.hidden = !state.server.enableResponsesApiMode;
+  responsesOption.disabled = !state.server.enableResponsesApiMode;
+  if (!state.server.enableResponsesApiMode && normalizeApiMode(state.workspace.settings.apiMode) === "responses") {
+    state.workspace.settings.apiMode = "images";
+    if (els.modelInput && (!els.modelInput.value.trim() || els.modelInput.value === defaultModelForMode("responses"))) {
+      state.workspace.settings.model = defaultModelForMode("images");
+      els.modelInput.value = state.workspace.settings.model;
+    }
+    if (els.apiModeSelect) els.apiModeSelect.value = "images";
+    scheduleWorkspaceSave();
   }
 }
 
@@ -256,7 +299,7 @@ function bindEvents() {
   });
 
   els.inputMaxSideSelect.addEventListener("change", () => {
-    state.workspace.retouchOptions.inputMaxSide = Number(els.inputMaxSideSelect.value);
+    state.workspace.retouchOptions.inputMaxSide = normalizeInputMaxSide(els.inputMaxSideSelect.value);
     scheduleWorkspaceSave();
   });
 
@@ -266,9 +309,14 @@ function bindEvents() {
   });
 
   els.apiModeSelect.addEventListener("change", () => {
-    state.workspace.settings.apiMode = els.apiModeSelect.value;
+    const selectedApiMode = normalizeApiMode(els.apiModeSelect.value);
+    state.workspace.settings.apiMode =
+      selectedApiMode === "responses" && !state.server.enableResponsesApiMode ? "images" : selectedApiMode;
+    if (els.apiModeSelect.value !== state.workspace.settings.apiMode) {
+      els.apiModeSelect.value = state.workspace.settings.apiMode;
+    }
     if (!els.modelInput.value.trim()) {
-      state.workspace.settings.model = defaultModelForMode(els.apiModeSelect.value);
+      state.workspace.settings.model = defaultModelForMode(state.workspace.settings.apiMode);
       els.modelInput.value = state.workspace.settings.model;
     }
     scheduleWorkspaceSave();
@@ -337,6 +385,9 @@ function mergeWorkspace(workspace) {
   const merged = structuredClone(DEFAULT_WORKSPACE);
   if (workspace && typeof workspace === "object") {
     Object.assign(merged, workspace);
+    const previousSchemaVersion = Number(workspace.schemaVersion || 1);
+    const shouldMigrateQualityDefaults = previousSchemaVersion < 2;
+    const shouldMigrateSmartUploadDefaults = previousSchemaVersion < 3;
     if (!workspace.prompt || workspace.prompt === LEGACY_NATURAL_RETOUCH_PROMPT) {
       merged.prompt = NATURAL_RETOUCH_PROMPT;
     }
@@ -348,11 +399,38 @@ function mergeWorkspace(workspace) {
       ...DEFAULT_WORKSPACE.retouchOptions,
       ...(workspace.retouchOptions || {})
     };
+    if (shouldMigrateQualityDefaults) {
+      if (merged.retouchOptions.size === "1024x1024") {
+        merged.retouchOptions.size = DEFAULT_WORKSPACE.retouchOptions.size;
+      }
+      if (merged.retouchOptions.quality === "auto") {
+        merged.retouchOptions.quality = DEFAULT_WORKSPACE.retouchOptions.quality;
+      }
+      if (Number(merged.retouchOptions.inputMaxSide) === 2048) {
+        merged.retouchOptions.inputMaxSide = DEFAULT_WORKSPACE.retouchOptions.inputMaxSide;
+      }
+    }
+    if (shouldMigrateSmartUploadDefaults) {
+      const inputMaxSide = normalizeInputMaxSide(merged.retouchOptions.inputMaxSide);
+      if (inputMaxSide === 0 || inputMaxSide === 2048) {
+        merged.retouchOptions.inputMaxSide = DEFAULT_WORKSPACE.retouchOptions.inputMaxSide;
+      } else {
+        merged.retouchOptions.inputMaxSide = inputMaxSide;
+      }
+      if (Number(merged.retouchOptions.concurrency) === 3) {
+        merged.retouchOptions.concurrency = DEFAULT_WORKSPACE.retouchOptions.concurrency;
+      }
+    } else {
+      merged.retouchOptions.inputMaxSide = normalizeInputMaxSide(merged.retouchOptions.inputMaxSide);
+    }
+    merged.schemaVersion = WORKSPACE_SCHEMA_VERSION;
   }
   return merged;
 }
 
 function syncFormsFromState() {
+  ensureConcurrencyOptions();
+  configureApiModeOptions();
   els.searchInput.value = state.workspace.filters.search || "";
   els.statusFilter.value = state.workspace.filters.status || "all";
   els.ratingFilter.value = String(state.workspace.filters.rating || 0);
@@ -361,7 +439,9 @@ function syncFormsFromState() {
   els.sizeSelect.value = state.workspace.retouchOptions.size || "1024x1024";
   els.qualitySelect.value = state.workspace.retouchOptions.quality || "auto";
   els.formatSelect.value = state.workspace.retouchOptions.outputFormat || "jpeg";
-  els.inputMaxSideSelect.value = String(state.workspace.retouchOptions.inputMaxSide ?? 2048);
+  els.inputMaxSideSelect.value = String(
+    normalizeInputMaxSide(state.workspace.retouchOptions.inputMaxSide)
+  );
   els.concurrencySelect.value = String(clampConcurrency(state.workspace.retouchOptions.concurrency));
   els.apiModeSelect.value = normalizeApiMode(state.workspace.settings.apiMode);
   els.baseUrlInput.value = state.workspace.settings.baseUrl || "";
@@ -369,6 +449,19 @@ function syncFormsFromState() {
   els.modelInput.value =
     state.workspace.settings.model || defaultModelForMode(state.workspace.settings.apiMode);
   els.codexCliInput.checked = Boolean(state.workspace.settings.codexCli);
+}
+
+function ensureConcurrencyOptions() {
+  const max = getMaxClientConcurrency();
+  const selected = clampConcurrency(state.workspace.retouchOptions.concurrency);
+  const highestOption = Math.max(max, selected);
+  els.concurrencySelect.innerHTML = "";
+  for (let value = 1; value <= highestOption; value += 1) {
+    const option = document.createElement("option");
+    option.value = String(value);
+    option.textContent = String(value);
+    els.concurrencySelect.append(option);
+  }
 }
 
 function normalizeInterruptedJobs() {
@@ -810,12 +903,18 @@ async function startBatchRetouch({ resumeOnly = false } = {}) {
   const concurrency = clampConcurrency(state.workspace.retouchOptions.concurrency);
   setStatus(`开始批量修片，并发 ${concurrency}。`, false);
 
+  let batchError = null;
   try {
     await runServerBatchRetouch(queue, {
       prompt,
       concurrency,
       signal: batchAbortController.signal
     });
+  } catch (error) {
+    batchError = error;
+    if (!state.batch.stopRequested) {
+      markActiveBatchAsQueued(error.message || "批量任务中断，可继续未完成任务");
+    }
   } finally {
     const wasStopped = state.batch.stopRequested;
     state.batch.running = false;
@@ -826,7 +925,9 @@ async function startBatchRetouch({ resumeOnly = false } = {}) {
     closeBatchEventSource();
     scheduleWorkspaceSave();
     render();
-    if (wasStopped) {
+    if (batchError && !wasStopped) {
+      setStatus(`批量修片中断：${batchError.message || "未知错误"}，可继续未完成任务。`, true);
+    } else if (wasStopped) {
       setStatus("批量任务已停止，未完成的照片保持待修状态。", false);
     } else if (state.photos.some((photo) => photo.confirmed && photo.status === "error")) {
       setStatus("批量修片结束，部分照片失败，可继续未完成任务。", true);
@@ -839,6 +940,24 @@ async function startBatchRetouch({ resumeOnly = false } = {}) {
 
 async function runServerBatchRetouch(queue, options) {
   markBatchQueued(queue);
+
+  const chunkSize = getBatchChunkSize(options.concurrency);
+  for (let index = 0; index < queue.length; index += chunkSize) {
+    if (options.signal.aborted || state.batch.stopRequested) return;
+    const chunk = queue.slice(index, index + chunkSize);
+    setStatus(
+      `提交批量任务：${index + 1}-${Math.min(index + chunk.length, queue.length)}/${queue.length}`,
+      false
+    );
+    await runServerBatchRetouchChunk(chunk, {
+      ...options,
+      offset: index,
+      total: queue.length
+    });
+  }
+}
+
+async function runServerBatchRetouchChunk(queue, options) {
   const response = await fetch("/api/retouch/batch", {
     method: "POST",
     body: await buildBatchRetouchForm(queue, options),
@@ -873,6 +992,24 @@ function markBatchQueued(queue) {
   render();
 }
 
+function markActiveBatchAsQueued(message) {
+  const activeIds = new Set(state.batch.activeIds);
+  state.photos = state.photos.map((photo) => {
+    if (!photo.confirmed || photo.status === "done") return photo;
+    if (photo.status !== "processing" && !activeIds.has(photo.id)) return photo;
+    return {
+      ...photo,
+      status: "queued",
+      confirmed: true,
+      picked: true,
+      errorMessage: message,
+      processingStartedAt: 0
+    };
+  });
+  schedulePhotosSave();
+  render();
+}
+
 async function buildBatchRetouchForm(queue, options) {
   const settings = state.workspace.settings;
   const apiMode = normalizeApiMode(settings.apiMode);
@@ -891,14 +1028,24 @@ async function buildBatchRetouchForm(queue, options) {
 
   let prepared = 0;
   for (const photo of queue) {
-    setStatus(`正在准备上传：${prepared + 1}/${queue.length} ${photo.relativePath || photo.name}`, false);
+    const absoluteIndex =
+      Number.isFinite(options.offset) && Number.isFinite(options.total)
+        ? `${options.offset + prepared + 1}/${options.total}`
+        : `${prepared + 1}/${queue.length}`;
+    setStatus(`正在准备上传：${absoluteIndex} ${photo.relativePath || photo.name}`, false);
     const uploadBlob = await prepareUploadBlob(photo.originalBlob, {
-      maxSide: state.workspace.retouchOptions.inputMaxSide,
+      inputMaxSide: state.workspace.retouchOptions.inputMaxSide,
       mimeType: "image/jpeg",
-      quality: 0.9
+      quality: SMART_UPLOAD_JPEG_QUALITY
     });
     form.append("id", photo.id);
-    form.append("image", new File([uploadBlob], replaceExtension(photo.name, "jpg"), { type: uploadBlob.type || "image/jpeg" }));
+    form.append("item_size", resolveOutputSizeForPhoto(photo));
+    form.append("image_name", replaceExtension(photo.name, "jpg"));
+    if (apiMode === "responses") {
+      form.append("image_data_url", await blobToDataUrl(uploadBlob));
+    } else {
+      form.append("image", buildUploadFile(photo, uploadBlob));
+    }
     prepared += 1;
   }
 
@@ -908,17 +1055,20 @@ async function buildBatchRetouchForm(queue, options) {
 function listenToBatchJob(jobId, signal) {
   return new Promise((resolve, reject) => {
     let settled = false;
+    let reconnectTimer = null;
+    let reconnectAttempts = 0;
     closeBatchEventSource();
-    batchEventSource = new EventSource(`/api/retouch/batch/${encodeURIComponent(jobId)}?stream=1`);
 
     const settle = (callback, value) => {
       if (settled) return;
       settled = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       closeBatchEventSource();
       callback(value);
     };
 
     const handleMessage = (event) => {
+      reconnectAttempts = 0;
       const snapshot = JSON.parse(event.data);
       applyBatchSnapshot(snapshot);
       if (snapshot.state === "done") {
@@ -930,21 +1080,48 @@ function listenToBatchJob(jobId, signal) {
       }
     };
 
-    batchEventSource.addEventListener("snapshot", handleMessage);
-    batchEventSource.addEventListener("update", handleMessage);
-    batchEventSource.onerror = async () => {
+    const connect = () => {
+      if (settled || signal.aborted || state.batch.stopRequested) return;
+      closeBatchEventSource();
+      batchEventSource = new EventSource(`/api/retouch/batch/${encodeURIComponent(jobId)}?stream=1`);
+      batchEventSource.addEventListener("snapshot", handleMessage);
+      batchEventSource.addEventListener("update", handleMessage);
+      batchEventSource.onerror = handleStreamError;
+    };
+
+    const handleStreamError = async () => {
+      closeBatchEventSource();
+      if (reconnectTimer) return;
       if (!state.batch.stopRequested && !signal.aborted) {
         try {
           const snapshot = await fetchBatchSnapshot(jobId);
           applyBatchSnapshot(snapshot);
           if (snapshot.state !== "running") {
             settle(resolve);
+            return;
           }
+          reconnectAttempts += 1;
+          const delayMs = Math.min(5000, 500 * 2 ** Math.min(reconnectAttempts, 4));
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            connect();
+          }, delayMs);
         } catch {
-          settle(reject, new Error("批量状态连接中断"));
+          reconnectAttempts += 1;
+          if (reconnectAttempts >= 8) {
+            settle(reject, new Error("批量状态连接中断"));
+            return;
+          }
+          const delayMs = Math.min(8000, 500 * 2 ** Math.min(reconnectAttempts, 4));
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            connect();
+          }, delayMs);
         }
       }
     };
+
+    connect();
     signal.addEventListener(
       "abort",
       () => {
@@ -999,7 +1176,7 @@ function mergeBatchItemIntoPhoto(photo, item) {
       status: "processing",
       confirmed: true,
       picked: true,
-      errorMessage: "",
+      errorMessage: item.error || "",
       processingStartedAt: item.startedAt || photo.processingStartedAt || Date.now()
     };
   }
@@ -1191,9 +1368,9 @@ async function requestRetouch(photo, prompt, signal) {
   const settings = state.workspace.settings;
   const apiMode = normalizeApiMode(settings.apiMode);
   const uploadBlob = await prepareUploadBlob(photo.originalBlob, {
-    maxSide: state.workspace.retouchOptions.inputMaxSide,
+    inputMaxSide: state.workspace.retouchOptions.inputMaxSide,
     mimeType: "image/jpeg",
-    quality: 0.9
+    quality: SMART_UPLOAD_JPEG_QUALITY
   });
   const uploadName = replaceExtension(photo.name, "jpg");
   setStatus(
@@ -1202,9 +1379,9 @@ async function requestRetouch(photo, prompt, signal) {
   );
 
   const form = new FormData();
-  form.set("image", new File([uploadBlob], uploadName, { type: uploadBlob.type || "image/jpeg" }));
+  form.set("image_name", uploadName);
   form.set("prompt", prompt);
-  form.set("size", state.workspace.retouchOptions.size);
+  form.set("size", resolveOutputSizeForPhoto(photo));
   form.set("quality", state.workspace.retouchOptions.quality);
   form.set("output_format", state.workspace.retouchOptions.outputFormat);
   form.set("background", "auto");
@@ -1213,6 +1390,11 @@ async function requestRetouch(photo, prompt, signal) {
   form.set("base_url", settings.baseUrl);
   form.set("api_key", settings.apiKey);
   form.set("model", settings.model || defaultModelForMode(apiMode));
+  if (apiMode === "responses") {
+    form.set("image_data_url", await blobToDataUrl(uploadBlob));
+  } else {
+    form.set("image", buildUploadFile(photo, uploadBlob, uploadName));
+  }
 
   const response = await fetch("/api/retouch", {
     method: "POST",
@@ -1269,6 +1451,9 @@ function renderRequestMeta(photo) {
     `参数：${buildOptionSummary(summary)}`,
     `耗时：${status.durationMs ? `${status.durationMs}ms` : "-"}`
   ];
+  if (status.attempt || status.maxAttempts) {
+    lines.push(`重试：${status.attempt || 1}/${status.maxAttempts || 1}`);
+  }
   if (actual) {
     lines.push(`实际：${buildActualParamSummary(actual)}`);
   }
@@ -1293,9 +1478,11 @@ function renderApiStatus(status, isError = false) {
   const timeText = status.durationMs ? `${status.durationMs}ms` : "";
   const modeText = status.apiMode ? status.apiMode : "";
   const urlText = status.apiUrl ? status.apiUrl.replace(/^https?:\/\//, "") : "";
+  const attemptText =
+    status.attempt || status.maxAttempts ? ` · 尝试 ${status.attempt || 1}/${status.maxAttempts || 1}` : "";
   const errorText = status.error ? `；${status.error}` : "";
 
-  els.apiStatus.textContent = `${stateText} · ${httpText}${timeText ? ` · ${timeText}` : ""}${modeText ? ` · ${modeText}` : ""}${urlText ? ` · ${urlText}` : ""}${errorText}`;
+  els.apiStatus.textContent = `${stateText} · ${httpText}${timeText ? ` · ${timeText}` : ""}${attemptText}${modeText ? ` · ${modeText}` : ""}${urlText ? ` · ${urlText}` : ""}${errorText}`;
   els.apiStatus.classList.toggle("error", isError || status.state === "error");
   els.apiStatus.classList.toggle("ok", status.state === "ok");
 }
@@ -1427,13 +1614,17 @@ async function clearWorkspace() {
 }
 
 async function saveApiSettings() {
+  const selectedApiMode = normalizeApiMode(els.apiModeSelect.value);
+  const apiMode =
+    selectedApiMode === "responses" && !state.server.enableResponsesApiMode ? "images" : selectedApiMode;
   state.workspace.settings = {
-    apiMode: normalizeApiMode(els.apiModeSelect.value),
+    apiMode,
     baseUrl: els.baseUrlInput.value.trim().replace(/\/+$/, ""),
     apiKey: els.apiKeyInput.value.trim(),
-    model: els.modelInput.value.trim() || defaultModelForMode(els.apiModeSelect.value),
+    model: els.modelInput.value.trim() || defaultModelForMode(apiMode),
     codexCli: els.codexCliInput.checked
   };
+  syncFormsFromState();
   await persistWorkspace();
   setStatus("API 设置已保存。", false);
 }
@@ -1584,10 +1775,53 @@ function defaultModelForMode(apiMode) {
   return normalizeApiMode(apiMode) === "responses" ? "gpt-5.5" : "gpt-image-2";
 }
 
+function normalizeInputMaxSide(value) {
+  if (value === "smart") return "smart";
+  const number = Number(value);
+  if (!Number.isFinite(number)) return DEFAULT_WORKSPACE.retouchOptions.inputMaxSide;
+  return Math.max(0, Math.round(number));
+}
+
+function resolveOutputSizeForPhoto(photo) {
+  const configuredSize = state.workspace.retouchOptions.size || "match";
+  if (configuredSize !== "match") return configuredSize;
+
+  const width = Number(photo?.width || 0);
+  const height = Number(photo?.height || 0);
+  if (!width || !height) return "auto";
+
+  const ratio = width / height;
+  if (ratio >= 1.12) return "1536x1024";
+  if (ratio <= 0.9) return "1024x1536";
+  return "1024x1024";
+}
+
 function clampConcurrency(value) {
   const number = Number(value);
-  if (!Number.isFinite(number)) return 3;
-  return Math.min(4, Math.max(1, Math.round(number)));
+  if (!Number.isFinite(number)) return DEFAULT_WORKSPACE.retouchOptions.concurrency;
+  return Math.min(getMaxClientConcurrency(), Math.max(1, Math.round(number)));
+}
+
+function clampServerConcurrency(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return FALLBACK_MAX_RETOUCH_CONCURRENCY;
+  return Math.min(MAX_CLIENT_CONCURRENCY, Math.max(1, Math.round(number)));
+}
+
+function getMaxClientConcurrency() {
+  return clampServerConcurrency(state.server?.maxRetouchConcurrency || FALLBACK_MAX_RETOUCH_CONCURRENCY);
+}
+
+function getBatchChunkSize(concurrency) {
+  return Math.max(
+    1,
+    Math.min(getMaxBatchChunkSize(), clampConcurrency(concurrency) * BATCH_CHUNK_MULTIPLIER)
+  );
+}
+
+function getMaxBatchChunkSize() {
+  const maxBatchItems = Number(state.server?.maxBatchItems || DEFAULT_MAX_BATCH_CHUNK_SIZE);
+  return Math.max(1, Math.min(DEFAULT_MAX_BATCH_CHUNK_SIZE, Math.round(maxBatchItems)));
 }
 
 function shortEndpoint(apiUrl) {
@@ -1637,13 +1871,19 @@ function cssUrl(value) {
 }
 
 async function prepareUploadBlob(blob, options) {
-  const maxSide = Number(options.maxSide || 0);
-  if (!maxSide) return blob;
-
   const bitmap = await createImageBitmap(blob);
   try {
+    const inputMaxSide = options.inputMaxSide ?? options.maxSide;
+    const longestSide = Math.max(bitmap.width, bitmap.height);
+    const isSmart = inputMaxSide === "smart";
+    const maxSide = isSmart ? SMART_UPLOAD_MAX_SIDE : Number(inputMaxSide || 0);
+    if (!isSmart && !maxSide) return blob;
+    if (isSmart && blob.size <= SMART_UPLOAD_MAX_BYTES && longestSide <= SMART_UPLOAD_MAX_SIDE) {
+      return blob;
+    }
+
     const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
-    if (scale >= 1 && blob.type === options.mimeType) return blob;
+    if (!isSmart && scale >= 1 && blob.type === options.mimeType) return blob;
 
     const width = Math.max(1, Math.round(bitmap.width * scale));
     const height = Math.max(1, Math.round(bitmap.height * scale));
@@ -1653,19 +1893,58 @@ async function prepareUploadBlob(blob, options) {
     const context = canvas.getContext("2d", { alpha: false });
     context.drawImage(bitmap, 0, 0, width, height);
 
-    return await new Promise((resolve, reject) => {
-      canvas.toBlob(
-        (result) => {
-          if (result) resolve(result);
-          else reject(new Error("图片压缩失败"));
-        },
-        options.mimeType,
-        options.quality
-      );
-    });
+    const prepared = isSmart
+      ? await encodeSmartUpload(canvas, options.mimeType, options.quality)
+      : await encodeCanvasBlob(canvas, options.mimeType, options.quality);
+    return prepared.size <= blob.size || isSmart || longestSide > maxSide ? prepared : blob;
   } finally {
     bitmap.close();
   }
+}
+
+async function encodeSmartUpload(canvas, mimeType, initialQuality) {
+  const qualities = [initialQuality || SMART_UPLOAD_JPEG_QUALITY, 0.9, 0.88, 0.86];
+  let best = null;
+  for (const quality of qualities) {
+    const blob = await encodeCanvasBlob(canvas, mimeType, quality);
+    best = blob;
+    if (blob.size <= SMART_UPLOAD_MAX_BYTES) return blob;
+  }
+  return best;
+}
+
+function encodeCanvasBlob(canvas, mimeType, quality) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (result) => {
+        if (result) resolve(result);
+        else reject(new Error("图片压缩失败"));
+      },
+      mimeType,
+      quality
+    );
+  });
+}
+
+function buildUploadFile(photo, blob, fallbackName = "") {
+  const mimeType = blob.type || photo.originalMimeType || "image/jpeg";
+  const fileName =
+    blob === photo.originalBlob
+      ? photo.name
+      : fallbackName || replaceExtension(photo.name, extensionFromMime(mimeType));
+  return new File([blob], fileName, { type: mimeType });
+}
+
+async function blobToDataUrl(blob) {
+  const buffer = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
+  }
+  const mimeType = blob.type || "application/octet-stream";
+  return `data:${mimeType};base64,${btoa(binary)}`;
 }
 
 async function readImageDimensions(blob) {
@@ -1814,13 +2093,32 @@ function scheduleWorkspaceSave() {
 
 function schedulePhotosSave(photo) {
   if (photo) {
-    dbPut("photos", photo).catch((error) => console.error(error));
-    return;
+    pendingPhotoSaveIds.add(photo.id);
+  } else {
+    for (const item of state.photos) {
+      pendingPhotoSaveIds.add(item.id);
+    }
   }
   if (photosSaveTimer) clearTimeout(photosSaveTimer);
   photosSaveTimer = setTimeout(() => {
-    persistAllPhotos().catch((error) => console.error(error));
+    flushPendingPhotoSaves().catch((error) => console.error(error));
   }, 150);
+}
+
+async function flushPendingPhotoSaves() {
+  const ids = new Set(pendingPhotoSaveIds);
+  pendingPhotoSaveIds.clear();
+  photosSaveTimer = null;
+  if (!ids.size) return;
+  const photos = state.photos.filter((photo) => ids.has(photo.id));
+  try {
+    await persistPhotos(photos);
+  } catch (error) {
+    for (const id of ids) {
+      pendingPhotoSaveIds.add(id);
+    }
+    throw error;
+  }
 }
 
 async function clearDatabase() {

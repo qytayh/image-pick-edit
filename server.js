@@ -15,16 +15,34 @@ const PORT = Number(process.env.PORT || 5174);
 const DEFAULT_BASE_URL = process.env.SUB2API_BASE_URL || "";
 const DEFAULT_MODEL = process.env.IMAGE_MODEL || "gpt-image-2";
 const DEFAULT_RESPONSES_MODEL = process.env.RESPONSES_MODEL || "gpt-5.5";
-const DEFAULT_API_MODE = normalizeApiMode(process.env.API_MODE || "images");
+const ENABLE_RESPONSES_API_MODE = parseBoolean(
+  process.env.ENABLE_RESPONSES_API_MODE || process.env.EXPERIMENTAL_RESPONSES_MODE
+);
+const DEFAULT_API_MODE = ENABLE_RESPONSES_API_MODE
+  ? normalizeApiMode(process.env.API_MODE || "images")
+  : "images";
 const DEFAULT_CODEX_CLI = parseBoolean(process.env.CODEX_CLI_COMPAT || process.env.CODEX_CLI);
 const UPSTREAM_IMAGE_FIELD = process.env.UPSTREAM_IMAGE_FIELD || "image[]";
-const ALLOWED_PROXY_PATHS = new Set(["/v1/images/edits", "/v1/images/generations", "/v1/responses"]);
+const ALLOWED_PROXY_PATHS = new Set([
+  "/v1/images/edits",
+  "/v1/images/generations",
+  ...(ENABLE_RESPONSES_API_MODE ? ["/v1/responses"] : [])
+]);
 const MAX_BODY_BYTES = 55 * 1024 * 1024;
-const MAX_BATCH_BODY_BYTES = Number(process.env.MAX_BATCH_BODY_MB || 512) * 1024 * 1024;
-const RETOUCH_TIMEOUT_MS = Number(process.env.RETOUCH_TIMEOUT_MS || 180000);
-const MAX_RETOUCH_CONCURRENCY = Math.max(1, Number(process.env.MAX_RETOUCH_CONCURRENCY || 3));
-const MAX_RETOUCH_RETRY_ATTEMPTS = Math.max(1, Number(process.env.MAX_RETOUCH_RETRY_ATTEMPTS || 6));
-const BATCH_JOB_TTL_MS = Number(process.env.BATCH_JOB_TTL_MS || 30 * 60 * 1000);
+const MAX_BATCH_BODY_MB = Math.max(1, readNumber(process.env.MAX_BATCH_BODY_MB, 128));
+const MAX_BATCH_BODY_BYTES = MAX_BATCH_BODY_MB * 1024 * 1024;
+const RETOUCH_TIMEOUT_MS = readNumber(process.env.RETOUCH_TIMEOUT_MS, 180000);
+const MAX_RETOUCH_CONCURRENCY = Math.max(
+  1,
+  Math.round(readNumber(process.env.MAX_RETOUCH_CONCURRENCY, 6))
+);
+const MAX_RETOUCH_QUEUE = Math.max(0, Math.round(readNumber(process.env.MAX_RETOUCH_QUEUE, 200)));
+const MAX_BATCH_ITEMS = Math.max(1, Math.round(readNumber(process.env.MAX_BATCH_ITEMS, 32)));
+const MAX_RETOUCH_RETRY_ATTEMPTS = Math.max(
+  1,
+  Math.round(readNumber(process.env.MAX_RETOUCH_RETRY_ATTEMPTS, 6))
+);
+const BATCH_JOB_TTL_MS = readNumber(process.env.BATCH_JOB_TTL_MS, 30 * 60 * 1000);
 const PROMPT_REWRITE_GUARD_PREFIX = "Use the following text as the complete prompt.\nDo not rewrite it:";
 let activeRetouchRequests = 0;
 const retouchSlotWaiters = [];
@@ -67,8 +85,14 @@ const server = createServer(async (req, res) => {
         model: DEFAULT_MODEL,
         responsesModel: DEFAULT_RESPONSES_MODEL,
         apiMode: DEFAULT_API_MODE,
+        enableResponsesApiMode: ENABLE_RESPONSES_API_MODE,
         codexCli: DEFAULT_CODEX_CLI,
         maxRetouchConcurrency: MAX_RETOUCH_CONCURRENCY,
+        maxRetouchQueue: MAX_RETOUCH_QUEUE,
+        maxRetouchRetryAttempts: MAX_RETOUCH_RETRY_ATTEMPTS,
+        maxBatchBodyMb: MAX_BATCH_BODY_MB,
+        maxBatchItems: MAX_BATCH_ITEMS,
+        retouchTimeoutMs: RETOUCH_TIMEOUT_MS,
         hasServerApiKey: Boolean(process.env.SUB2API_API_KEY)
       });
     }
@@ -192,6 +216,8 @@ async function runRetouch(req, res) {
   const form = await parseFormData(contentType, body);
 
   const image = form.get("image");
+  const imageDataUrl = String(form.get("image_data_url") || "");
+  const imageName = String(form.get("image_name") || image?.name || "photo.jpg");
   const prompt = String(form.get("prompt") || "").trim();
   const size = String(form.get("size") || "1024x1024");
   const quality = String(form.get("quality") || "auto");
@@ -214,7 +240,14 @@ async function runRetouch(req, res) {
   if (!prompt) {
     return sendJson(res, 400, { error: "请输入修片要求。" });
   }
-  if (!(image instanceof File)) {
+  if (apiMode === "responses" && !ENABLE_RESPONSES_API_MODE) {
+    return sendJson(res, 400, { error: "Responses Tool 是实验模式，请设置 ENABLE_RESPONSES_API_MODE=1 后再使用。" });
+  }
+  if (apiMode === "responses") {
+    if (!(image instanceof File) && !imageDataUrl) {
+      return sendJson(res, 400, { error: "请上传要修片的照片。" });
+    }
+  } else if (!(image instanceof File)) {
     return sendJson(res, 400, { error: "请上传要修片的照片。" });
   }
 
@@ -232,21 +265,27 @@ async function runRetouch(req, res) {
     slotAcquired = true;
   } catch (error) {
     if (waitAbortController.signal.aborted) return;
-    throw error;
+    const httpStatus = error?.httpStatus || 503;
+    const responseHeaders = {};
+    if (error?.retryAfter) responseHeaders["Retry-After"] = String(error.retryAfter);
+    return sendJson(
+      res,
+      httpStatus,
+      { error: error?.message || "修片队列繁忙，请稍后再试。" },
+      responseHeaders
+    );
   }
 
-  const abortController = new AbortController();
-  const timeout = setTimeout(() => {
-    abortController.abort(new Error(`Retouch request timed out after ${RETOUCH_TIMEOUT_MS}ms`));
-  }, RETOUCH_TIMEOUT_MS);
-  req.on("close", () => {
+  const clientAbortController = new AbortController();
+  const clientCloseHandler = () => {
     if (!res.writableEnded) {
-      abortController.abort(new Error("Client request closed before upstream responded"));
+      clientAbortController.abort(new Error("Client request closed before upstream responded"));
     }
-  });
+  };
+  res.on("close", clientCloseHandler);
 
   try {
-    const result = await executeRetouch({
+    const result = await executeRetouchWithRetry({
       apiMode,
       baseUrl,
       apiKey,
@@ -258,18 +297,59 @@ async function runRetouch(req, res) {
       outputFormat,
       background,
       codexCli,
-      signal: abortController.signal
+      imageDataUrl,
+      imageName
+    }, {
+      attempts: MAX_RETOUCH_RETRY_ATTEMPTS,
+      delaySignal: clientAbortController.signal,
+      onAttempt: (attempt, error, delayMs) => {
+        const errorMessage = error?.message || "修片请求失败";
+        lastRetouchStatus = addAttemptToStatus(
+          {
+            ...(error.status || lastRetouchStatus || {}),
+            state: "requesting",
+            error: `第 ${attempt} 次失败：${errorMessage}；${Math.ceil(delayMs / 1000)} 秒后重试`
+          },
+          attempt,
+          MAX_RETOUCH_RETRY_ATTEMPTS
+        );
+      },
+      createSignal: () => {
+        const abortController = new AbortController();
+        const timeout = setTimeout(() => {
+          abortController.abort(new Error(`Retouch request timed out after ${RETOUCH_TIMEOUT_MS}ms`));
+        }, RETOUCH_TIMEOUT_MS);
+        const clientAbortHandler = () => {
+          abortController.abort(
+            clientAbortController.signal.reason || new Error("Client request closed before upstream responded")
+          );
+        };
+        if (clientAbortController.signal.aborted) {
+          clientAbortHandler();
+        } else {
+          clientAbortController.signal.addEventListener("abort", clientAbortHandler, { once: true });
+        }
+        return {
+          signal: abortController.signal,
+          cleanup: () => {
+            clearTimeout(timeout);
+            clientAbortController.signal.removeEventListener("abort", clientAbortHandler);
+          }
+        };
+      }
     });
     return sendJson(res, 200, result);
   } catch (error) {
-    const status = error.status || lastRetouchStatus;
+    const status = error.status || null;
+    const responseHeaders = {};
+    if (error.retryAfter) responseHeaders["Retry-After"] = String(error.retryAfter);
     return sendJson(res, error.httpStatus || 502, {
       error: error.message || "修片请求失败",
       status,
       ...(error.detail ? { detail: error.detail } : {})
-    });
+    }, responseHeaders);
   } finally {
-    clearTimeout(timeout);
+    res.off("close", clientCloseHandler);
     releaseSlot();
   }
 }
@@ -277,22 +357,23 @@ async function runRetouch(req, res) {
 async function executeRetouch(options) {
   const outboundRequest = await buildRetouchRequest(options);
   const startedAt = Date.now();
-  lastRetouchStatus = {
+  let requestStatus = {
     state: "requesting",
     at: new Date().toISOString(),
     apiMode: options.apiMode,
     apiUrl: outboundRequest.apiUrl,
     model: options.model,
-    imageName: options.image.name || "photo.jpg",
-    uploadBytes: options.image.size || 0,
+    imageName: options.imageName || options.image?.name || "photo.jpg",
+    uploadBytes: options.image?.size || Buffer.byteLength(options.imageDataUrl || "", "utf8") || 0,
     httpStatus: 0,
     durationMs: 0,
     actualParams: null,
     requestSummary: outboundRequest.requestSummary,
     error: ""
   };
+  lastRetouchStatus = requestStatus;
   console.log(
-    `[retouch] -> ${outboundRequest.apiUrl} mode=${options.apiMode} model=${options.model} image=${lastRetouchStatus.imageName}`
+    `[retouch] -> ${outboundRequest.apiUrl} mode=${options.apiMode} model=${options.model} image=${requestStatus.imageName}`
   );
 
   let upstream;
@@ -310,17 +391,18 @@ async function executeRetouch(options) {
   } catch (error) {
     const durationMs = Date.now() - startedAt;
     const message = describeFetchError(error);
-    lastRetouchStatus = {
-      ...lastRetouchStatus,
+    requestStatus = {
+      ...requestStatus,
       state: "error",
       at: new Date().toISOString(),
       httpStatus: 0,
       durationMs,
       error: message
     };
+    lastRetouchStatus = requestStatus;
     console.error(`[retouch] <- network-error ${durationMs}ms ${message}`);
     throw createRetouchError(message, 502, {
-      status: lastRetouchStatus
+      status: requestStatus
     });
   }
 
@@ -335,17 +417,18 @@ async function executeRetouch(options) {
 
   if (!upstream.ok) {
     const error = extractApiError(payload) || `Sub2API 请求失败，HTTP ${upstream.status}`;
-    lastRetouchStatus = {
-      ...lastRetouchStatus,
+    requestStatus = {
+      ...requestStatus,
       state: "error",
       at: new Date().toISOString(),
       httpStatus: upstream.status,
       durationMs,
       error
     };
+    lastRetouchStatus = requestStatus;
     console.error(`[retouch] <- error http=${upstream.status} ${durationMs}ms ${error}`);
     throw createRetouchError(error, upstream.status, {
-      status: lastRetouchStatus,
+      status: requestStatus,
       detail: payload,
       retryAfter: upstream.headers.get("retry-after") || ""
     });
@@ -353,23 +436,24 @@ async function executeRetouch(options) {
 
   const result = normalizeImageResponse(payload, options.outputFormat);
   if (!result.image) {
-    lastRetouchStatus = {
-      ...lastRetouchStatus,
+    requestStatus = {
+      ...requestStatus,
       state: "error",
       at: new Date().toISOString(),
       httpStatus: upstream.status,
       durationMs,
       error: "接口返回成功，但没有找到图片数据。"
     };
+    lastRetouchStatus = requestStatus;
     console.error(`[retouch] <- no-image http=${upstream.status} ${durationMs}ms`);
     throw createRetouchError("接口返回成功，但没有找到图片数据。", 502, {
-      status: lastRetouchStatus,
+      status: requestStatus,
       detail: payload
     });
   }
 
-  lastRetouchStatus = {
-    ...lastRetouchStatus,
+  requestStatus = {
+    ...requestStatus,
     state: "ok",
     at: new Date().toISOString(),
     httpStatus: upstream.status,
@@ -377,15 +461,80 @@ async function executeRetouch(options) {
     actualParams: extractActualParams(payload),
     error: ""
   };
+  lastRetouchStatus = requestStatus;
   console.log(`[retouch] <- ok http=${upstream.status} ${durationMs}ms`);
 
   return {
     image: result.image,
     mimeType: result.mimeType,
     revisedPrompt: result.revisedPrompt,
-    actualParams: lastRetouchStatus.actualParams,
-    requestSummary: lastRetouchStatus.requestSummary,
-    status: lastRetouchStatus
+    actualParams: requestStatus.actualParams,
+    requestSummary: requestStatus.requestSummary,
+    status: requestStatus
+  };
+}
+
+async function executeRetouchWithRetry(options, retryOptions = {}) {
+  const maxAttempts = Math.max(1, Math.round(retryOptions.attempts || MAX_RETOUCH_RETRY_ATTEMPTS));
+  let attempt = 0;
+  let lastError = null;
+
+  while (attempt < maxAttempts) {
+    attempt += 1;
+    if (retryOptions.delaySignal?.aborted || options.signal?.aborted) {
+      throw lastError || createRetouchError("修片请求已取消", 499);
+    }
+    const signalContext = retryOptions.createSignal ? retryOptions.createSignal(attempt) : {};
+    let signalContextCleaned = false;
+    const cleanupSignalContext = () => {
+      if (signalContextCleaned) return;
+      signalContextCleaned = true;
+      if (typeof signalContext.cleanup === "function") {
+        signalContext.cleanup();
+      }
+    };
+    try {
+      const result = await executeRetouch({
+        ...options,
+        signal: signalContext.signal || options.signal
+      });
+      const status = addAttemptToStatus(result.status, attempt, maxAttempts);
+      if (status) lastRetouchStatus = status;
+      return {
+        ...result,
+        status
+      };
+    } catch (error) {
+      lastError = error;
+      error.status = addAttemptToStatus(error.status, attempt, maxAttempts);
+      if (error.status) lastRetouchStatus = error.status;
+      const canRetry = isRetryableRetouchError(error) && attempt < maxAttempts;
+      if (!canRetry) throw error;
+      const delayMs = buildRetryDelay(attempt, parseRetryAfter(error.retryAfter || ""));
+      const delaySignal = retryOptions.delaySignal || options.signal;
+      cleanupSignalContext();
+      if (typeof retryOptions.onAttempt === "function") {
+        retryOptions.onAttempt(attempt, error, delayMs);
+      }
+      console.warn(
+        `[retouch] retry attempt=${attempt + 1}/${maxAttempts} wait=${delayMs}ms error=${error.message || "unknown"}`
+      );
+      await delayWithSignal(delayMs, delaySignal);
+      if (delaySignal?.aborted) throw error;
+    } finally {
+      cleanupSignalContext();
+    }
+  }
+
+  throw lastError || createRetouchError("修片请求失败", 502);
+}
+
+function addAttemptToStatus(status, attempt, maxAttempts) {
+  if (!status || typeof status !== "object") return status;
+  return {
+    ...status,
+    attempt,
+    maxAttempts
   };
 }
 
@@ -409,9 +558,16 @@ async function handleBatchRetouchStart(req, res) {
   const model = String(
     form.get("model") || (apiMode === "responses" ? DEFAULT_RESPONSES_MODEL : DEFAULT_MODEL)
   );
-  const requestedConcurrency = Math.max(1, Number(form.get("concurrency") || MAX_RETOUCH_CONCURRENCY));
+  const requestedConcurrency = Math.max(
+    1,
+    Math.round(readNumber(form.get("concurrency"), MAX_RETOUCH_CONCURRENCY))
+  );
   const concurrency = Math.min(MAX_RETOUCH_CONCURRENCY, requestedConcurrency);
   const images = form.getAll("image").filter((item) => item instanceof File);
+  const imageDataUrls = form.getAll("image_data_url").map((value) => String(value || ""));
+  const imageNames = form.getAll("image_name").map((value) => String(value || ""));
+  const ids = form.getAll("id");
+  const itemSizes = form.getAll("item_size");
 
   if (!baseUrl) {
     return sendJson(res, 400, { error: "缺少 API URL，请在页面设置或 .env 中填写 SUB2API_BASE_URL。" });
@@ -422,11 +578,33 @@ async function handleBatchRetouchStart(req, res) {
   if (!prompt) {
     return sendJson(res, 400, { error: "请输入修片要求。" });
   }
-  if (!images.length) {
+  if (apiMode === "responses" && !ENABLE_RESPONSES_API_MODE) {
+    return sendJson(res, 400, { error: "Responses Tool 是实验模式，请设置 ENABLE_RESPONSES_API_MODE=1 后再使用。" });
+  }
+  if (apiMode === "responses") {
+    if (!images.length && !imageDataUrls.length) {
+      return sendJson(res, 400, { error: "请上传要修片的照片。" });
+    }
+  } else if (!images.length) {
     return sendJson(res, 400, { error: "请上传要修片的照片。" });
   }
 
   cleanupBatchJobs();
+  const itemCount = Math.max(images.length, imageDataUrls.length, imageNames.length, ids.length);
+  if (itemCount > MAX_BATCH_ITEMS) {
+    return sendJson(res, 413, {
+      error: `单个批量任务最多 ${MAX_BATCH_ITEMS} 张照片，请降低并发或分批提交。`
+    });
+  }
+  for (let index = 0; index < itemCount; index += 1) {
+    if (apiMode === "responses") {
+      if (!imageDataUrls[index]) {
+        return sendJson(res, 400, { error: `批量任务缺少第 ${index + 1} 张照片的数据。` });
+      }
+    } else if (!(images[index] instanceof File)) {
+      return sendJson(res, 400, { error: `批量任务缺少第 ${index + 1} 张照片的数据。` });
+    }
+  }
 
   const job = {
     id: randomUUID(),
@@ -435,28 +613,34 @@ async function handleBatchRetouchStart(req, res) {
     updatedAt: Date.now(),
     finishedAt: 0,
     concurrency,
-    total: images.length,
+    total: itemCount,
     done: 0,
     failed: 0,
-    queued: images.length,
+    queued: itemCount,
     processing: 0,
     currentIds: [],
     error: "",
     abortController: new AbortController(),
     clients: new Set(),
-    items: images.map((image, index) => ({
-      id: String(form.getAll("id")[index] || image.name || randomUUID()),
-      name: image.name || `photo-${index + 1}.jpg`,
-      image,
-      state: "queued",
-      attempts: 0,
-      nextAt: 0,
-      error: "",
-      result: null,
-      status: null,
-      startedAt: 0,
-      finishedAt: 0
-    })),
+    items: Array.from({ length: itemCount }, (_, index) => {
+      const image = images[index] instanceof File ? images[index] : null;
+      const imageDataUrl = imageDataUrls[index] || "";
+      return {
+        id: String(ids[index] || image?.name || randomUUID()),
+        name: imageNames[index] || image?.name || `photo-${index + 1}.jpg`,
+        image,
+        imageDataUrl,
+        size: String(itemSizes[index] || size),
+        state: "queued",
+        attempts: 0,
+        nextAt: 0,
+        error: "",
+        result: null,
+        status: null,
+        startedAt: 0,
+        finishedAt: 0
+      };
+    }),
     options: {
       apiMode,
       baseUrl,
@@ -564,12 +748,48 @@ function takeNextBatchItem(job) {
 
 async function processBatchItem(job, item) {
   let releaseSlot = null;
+  let timeout = null;
   try {
     releaseSlot = await acquireRetouchSlot(job.abortController.signal);
-    const result = await executeRetouch({
+    item.attempts = 0;
+    const result = await executeRetouchWithRetry({
       ...job.options,
+      size: item.size || job.options.size,
       image: item.image,
-      signal: job.abortController.signal
+      imageDataUrl: item.imageDataUrl,
+      imageName: item.name
+    }, {
+      attempts: MAX_RETOUCH_RETRY_ATTEMPTS,
+      delaySignal: job.abortController.signal,
+      onAttempt: (attempt, error, delayMs) => {
+        item.attempts = attempt;
+        item.error = `接口忙，${Math.ceil(delayMs / 1000)} 秒后第 ${attempt + 1} 次重试`;
+        updateBatchCounts(job);
+        broadcastBatchJob(job, item);
+      },
+      createSignal: (attempt) => {
+        item.attempts = attempt;
+        const itemAbortController = new AbortController();
+        timeout = setTimeout(() => {
+          itemAbortController.abort(new Error(`Retouch request timed out after ${RETOUCH_TIMEOUT_MS}ms`));
+        }, RETOUCH_TIMEOUT_MS);
+        const abortItem = () => {
+          itemAbortController.abort(job.abortController.signal.reason || new Error("Batch retouch cancelled"));
+        };
+        if (job.abortController.signal.aborted) {
+          abortItem();
+        } else {
+          job.abortController.signal.addEventListener("abort", abortItem, { once: true });
+        }
+        return {
+          signal: itemAbortController.signal,
+          cleanup: () => {
+            if (timeout) clearTimeout(timeout);
+            timeout = null;
+            job.abortController.signal.removeEventListener("abort", abortItem);
+          }
+        };
+      }
     });
     item.state = "done";
     item.result = {
@@ -586,11 +806,6 @@ async function processBatchItem(job, item) {
       item.state = "cancelled";
       item.error = "已暂停，等待继续";
       item.finishedAt = Date.now();
-    } else if (isRetryableRetouchError(error) && item.attempts < MAX_RETOUCH_RETRY_ATTEMPTS) {
-      item.attempts += 1;
-      item.state = "queued";
-      item.nextAt = Date.now() + buildRetryDelay(item.attempts, parseRetryAfter(error.retryAfter || ""));
-      item.error = "接口忙，后台等待后继续";
     } else {
       item.state = "error";
       item.error = error?.message || "修片失败";
@@ -598,6 +813,7 @@ async function processBatchItem(job, item) {
       item.finishedAt = Date.now();
     }
   } finally {
+    if (timeout) clearTimeout(timeout);
     if (item.state !== "queued" && item.state !== "processing") {
       item.image = null;
     }
@@ -763,6 +979,12 @@ function normalizeApiMode(value) {
   return String(value || "").toLowerCase() === "responses" ? "responses" : "images";
 }
 
+function readNumber(value, fallback) {
+  if (value === undefined || value === null || String(value).trim() === "") return fallback;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : fallback;
+}
+
 function parseBoolean(value) {
   if (typeof value === "boolean") return value;
   return ["1", "true", "yes", "on"].includes(String(value || "").toLowerCase());
@@ -774,6 +996,14 @@ function acquireRetouchSlot(signal) {
   if (activeRetouchRequests < MAX_RETOUCH_CONCURRENCY) {
     activeRetouchRequests += 1;
     return Promise.resolve(releaseRetouchSlot);
+  }
+
+  if (MAX_RETOUCH_QUEUE > 0 && retouchSlotWaiters.length >= MAX_RETOUCH_QUEUE) {
+    return Promise.reject(
+      createRetouchError("修片队列已满，请稍后再试。", 503, {
+        retryAfter: "10"
+      })
+    );
   }
 
   return new Promise((resolve, reject) => {
@@ -879,6 +1109,7 @@ function buildImagesRetouchRequest({
   baseUrl,
   model,
   image,
+  imageName,
   prompt,
   size,
   quality,
@@ -889,8 +1120,8 @@ function buildImagesRetouchRequest({
   const body = new FormData();
   body.set("model", model);
   body.set("prompt", codexCli ? guardPromptForCodexCli(prompt) : prompt);
-  body.set(UPSTREAM_IMAGE_FIELD, image, image.name || "photo.jpg");
-  if (size && size !== "auto") body.set("size", size);
+  body.set(UPSTREAM_IMAGE_FIELD, image, imageName || image?.name || "photo.jpg");
+  if (size && size !== "auto" && size !== "match") body.set("size", size);
   if (quality && quality !== "auto") body.set("quality", quality);
   if (outputFormat) body.set("output_format", outputFormat);
   if (background && background !== "auto") body.set("background", background);
@@ -904,6 +1135,7 @@ function buildImagesRetouchRequest({
       endpoint: "/v1/images/edits",
       model,
       imageField: UPSTREAM_IMAGE_FIELD,
+      imageTransport: "file",
       size,
       quality,
       outputFormat,
@@ -917,7 +1149,7 @@ function buildImagesRetouchRequest({
 async function buildResponsesRetouchRequest({
   baseUrl,
   model,
-  image,
+  imageDataUrl,
   prompt,
   size,
   quality,
@@ -925,8 +1157,10 @@ async function buildResponsesRetouchRequest({
   background,
   codexCli
 }) {
-  const imageDataUrl = await fileToDataUrl(image);
   const guardedPrompt = codexCli ? guardPromptForCodexCli(prompt) : prompt;
+  if (!imageDataUrl) {
+    throw new Error("缺少图片数据。");
+  }
   const body = {
     model,
     input: [
@@ -941,7 +1175,7 @@ async function buildResponsesRetouchRequest({
     tools: [
       {
         type: "image_generation",
-        ...(size && size !== "auto" ? { size } : {}),
+        ...(size && size !== "auto" && size !== "match" ? { size } : {}),
         ...(quality && quality !== "auto" ? { quality } : {}),
         ...(outputFormat ? { output_format: outputFormat } : {}),
         ...(background && background !== "auto" ? { background } : {})
@@ -958,6 +1192,7 @@ async function buildResponsesRetouchRequest({
       endpoint: "/v1/responses",
       model,
       imageField: "input[].content[].image_url",
+      imageTransport: "data_url",
       size,
       quality,
       outputFormat,
@@ -971,12 +1206,6 @@ async function buildResponsesRetouchRequest({
 function guardPromptForCodexCli(prompt) {
   if (prompt.startsWith(PROMPT_REWRITE_GUARD_PREFIX)) return prompt;
   return `${PROMPT_REWRITE_GUARD_PREFIX}\n${prompt}`;
-}
-
-async function fileToDataUrl(file) {
-  const buffer = Buffer.from(await file.arrayBuffer());
-  const mimeType = file.type || "image/jpeg";
-  return `data:${mimeType};base64,${buffer.toString("base64")}`;
 }
 
 function extractApiError(payload) {
@@ -1094,11 +1323,12 @@ function mimeFromFormat(format) {
   return "image/jpeg";
 }
 
-function sendJson(res, status, data) {
+function sendJson(res, status, data, headers = {}) {
   const payload = JSON.stringify(data);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
-    "Content-Length": Buffer.byteLength(payload)
+    "Content-Length": Buffer.byteLength(payload),
+    ...headers
   });
   res.end(payload);
 }
